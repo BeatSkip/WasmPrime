@@ -29,9 +29,10 @@
 //! Line-oriented `key value` text, version first, one line per field, and one
 //! line per key event. Numbers are decimal; `free_space` carries the two drives
 //! (`A:`, `C:`) in that order; the decoder rejects an unknown key, a field it
-//! cannot parse, a missing field, a field that appears twice, and a version it
-//! does not know — a truncated, duplicated or foreign feed must fail by name
-//! rather than replay against the wrong disk, image or ratio (review focus 5).
+//! cannot parse, a missing field, a field that appears twice, a version it does
+//! not know, and the one unperformable value (`ticks_per_step 0`) — a
+//! truncated, duplicated, foreign or impossible feed must fail by name rather
+//! than replay against the wrong disk, image or ratio (review focus 5).
 //!
 //! ```text
 //! feed_version 1
@@ -147,6 +148,15 @@ pub enum FeedError {
     /// Last-wins would replay a value the encoder never wrote — two ratios in
     /// one record is a hand edit half-applied, not a longer record (P2 Task 5).
     DuplicateField { line: usize },
+    /// `ticks_per_step 0` on `line`: a tick needs at least one instruction.
+    ///
+    /// The timer block refuses a zero ratio (`timer::TimerBlock`'s
+    /// `set_steps_per_tick` asserts `n >= 1`), so a record that takes the
+    /// reciprocal to nothing describes a run this build cannot perform. Refused
+    /// here, at the parse boundary, so every caller — the CLI, wasm, a test —
+    /// gets a named error instead of a panic (or, in wasm, an abort) when it
+    /// applies the record.
+    ZeroRatio { line: usize },
     /// The feed was recorded against a different workspace image.
     WorkspaceMismatch { feed: u64, loaded: u64 },
 }
@@ -167,6 +177,10 @@ impl std::fmt::Display for FeedError {
             FeedError::DuplicateField { line } => write!(
                 f,
                 "feed line {line} repeats a field feed_version {FEED_VERSION} allows exactly once"
+            ),
+            FeedError::ZeroRatio { line } => write!(
+                f,
+                "feed line {line} records ticks_per_step 0: a tick needs at least one instruction"
             ),
             FeedError::WorkspaceMismatch { feed, loaded } => write!(
                 f,
@@ -261,8 +275,9 @@ pub struct Feed {
     pub workspace_fnv: u64,
     /// Instructions per tick, i.e. the timer ratio (spec §8.8): the value the
     /// run's timer block is set to before the first instruction. 0 is not a
-    /// ratio (`timer::TimerBlock::set_steps_per_tick` refuses one), so a feed
-    /// that records it describes a run this build cannot perform.
+    /// ratio (`timer::TimerBlock::set_steps_per_tick` asserts `n >= 1`), so
+    /// [`Feed::decode`] refuses a record that carries it
+    /// ([`FeedError::ZeroRatio`]) rather than letting it panic at apply time.
     pub ticks_per_step: u32,
     /// Instruction budget the run was measured with.
     pub steps: u64,
@@ -395,7 +410,16 @@ impl Feed {
                     }
                     "ticks_per_step" => {
                         seen_once(&mut seen, 1 << 2, line)?;
-                        feed.ticks_per_step = number::<u32>(rest, line)?;
+                        let ratio = number::<u32>(rest, line)?;
+                        // A zero ratio is the one value of a well-formed field
+                        // this build cannot perform: the timer's
+                        // `set_steps_per_tick` asserts `n >= 1`. Refuse it here
+                        // so the failure is a named `feed refused:` (exit 2)
+                        // rather than a panic at apply time.
+                        if ratio == 0 {
+                            return Err(FeedError::ZeroRatio { line });
+                        }
+                        feed.ticks_per_step = ratio;
                     }
                     "steps" => {
                         seen_once(&mut seen, 1 << 3, line)?;

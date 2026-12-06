@@ -134,6 +134,17 @@ fn a_second_feed_version_line_is_refused() {
 }
 
 #[test]
+fn a_zero_timer_ratio_is_refused_by_line() {
+    // A tick needs at least one instruction: that is the timer block's own
+    // contract (`TimerBlock::set_steps_per_tick` asserts `n >= 1`), so a record
+    // saying otherwise describes a run this build cannot perform. Refusing it
+    // here makes the CLI say `feed refused:` and exit 2 like every sibling
+    // refusal, instead of panicking at apply time (and aborting in wasm).
+    let text = edit("ticks_per_step 80", "ticks_per_step 0");
+    assert_eq!(Feed::decode(&text).unwrap_err(), FeedError::ZeroRatio { line: 4 });
+}
+
+#[test]
 fn a_duplicate_field_is_refused_by_line() {
     // Two ratios in one record. Last-wins would replay 160 while the first line
     // says 80 — exactly the silent half-apply the strict decoder exists to stop.
