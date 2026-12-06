@@ -6,12 +6,14 @@
 
 pub mod bus;
 pub mod cpu;
+pub mod feed;
 pub mod loader;
 pub mod soc;
 pub mod svc;
 
 pub use bus::{Bus, FirstTouch};
 pub use cpu::{Cpu, Fault};
+pub use feed::{Feed, FeedError};
 pub use loader::{ImageInfo, LoadError, DEFAULT_BASE};
 pub use soc::{RunReport, Soc, StopReason};
 
