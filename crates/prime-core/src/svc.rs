@@ -203,7 +203,23 @@
 //!                              which advances; 0 at EOF
 //! 0x102a7 CreateFile          (name,…) → a handle onto the workspace VFS's
 //!                              file (0 when the file or the workspace is
-//!                              absent)
+//!                              absent), or — when the name is one of the
+//!                              five `\\?\` kernel devices (ARCH, BACK, BAT,
+//!                              FACTORY, USB) — a device handle from the
+//!                              0xDEEF0000 domain, minted before the
+//!                              workspace lookup is ever consulted
+//! 0x102ac DeviceIoControl      (handle, request, in, inSize, out, outSize,
+//!                              retlen, overlapped) → the device table's
+//!                              constant answer (BACK 0x109 → [out]=3 ret 1;
+//!                              FACTORY 0x100/0x101 ret 1, 0x102 zero-fills
+//!                              the output and reports its size; ARCH
+//!                              [out]=0; BAT 4×3.0f); 0 only for a handle
+//!                              the table does not hold
+//! 0x102ad CloseHandle          (handle) → 1 for a handle this layer held
+//!                              (device or file), 0 for anything else —
+//!                              primeu2's shape; primeshim's device_close
+//!                              answers the same 1/0, and the audit's
+//!                              \"0 or -1\" note reads its errno
 //! 0x100e3 _agetcurdir         (buf,len) → writes "A:\", returns the length
 //! 0x10270 _wfindfirst         (UTF16 pattern, ctx*, attrib_mask) → 0 when the
 //!                              first match was written into the context, -1
@@ -309,6 +325,28 @@ const APPLET_INFO_SIZE: u32 = 0x84;
 const PROCESS_DESC_SIZE: u32 = 152;
 /// `_OpenFile` failure code we report (`OS_ERR_FILE_NOT_FOUND`).
 const OS_ERR_FILE_NOT_FOUND: u32 = 0x02;
+/// `EINVAL` (22), the errno primeshim's drivers set on a bad ioctl argument
+/// (battery: refs/primeshim/src/system_shim.c:952-956; negative output size:
+/// refs/primeshim/src/system_shim.c:1024-1029). The Besta OS error space for
+/// it is unmeasured — Brief 2's caller evidence decides whether the guest
+/// reads it as anything but "nonzero".
+const OS_ERR_INVALID_PARAM: u32 = 22;
+
+/// The `\\?\` device-handle domain base: primeu2 reserves `0xDEEF'0000` for
+/// device handles (`HandleDomain::Device`, refs/primeu2/PrimU/Marshal.h:211-218)
+/// and mints upward from `+1` (refs/primeu2/PrimU/svc_devices.cpp:352-356,398).
+/// This layer's file handles live far below (`0x1000 + index` for built-in
+/// entries, `0x2000 + n` upward for workspace files) and its find handles are
+/// ids inside guest contexts, never raw handle values, so the ranges cannot
+/// meet — the reservation is primeu2's own.
+const DEVICE_HANDLE_BASE: u32 = 0xDEEF_0000;
+/// BACK `0x109`'s answer: the maximum backlight level
+/// (refs/primeu2/PrimU/svc_devices.cpp:757-764, "max level from ROM
+/// 0x3000D00C"; the audit measured it as the boot's only BACK ioctl).
+const BACKLIGHT_MAX_LEVEL: u32 = 3;
+/// BAT's answer: four float voltages of 3.0
+/// (refs/primeshim/src/system_shim.c:947-964).
+const BATTERY_VOLTS: f32 = 3.0;
 
 /// `find_context_t` size in bytes (refs/primeshim/src/filesystem.c:400-471:
 /// opaque words +0x00/+0x04, `filename_lfn` +0x08, `filename` +0x0c,
@@ -917,6 +955,156 @@ pub struct OpenFile {
     pub pos: usize,
 }
 
+/// The five `\\?\` kernel devices the device table routes
+/// (docs/evidence/2026-12-06-research-agenda-part2.md §3.2 side-discovery 3:
+/// the boot's CreateFile calls are all `\\?\` device names — ARCH, BACK and
+/// FACTORY measured; BAT and USB complete primeu2's boot-relevant set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceKind {
+    Arch,
+    Back,
+    Bat,
+    Factory,
+    Usb,
+}
+
+/// Classify a `\\?\` device name (`None` for a regular path). The shape is
+/// primeu2's `ClassifyBuiltinDevice` (refs/primeu2/PrimU/svc_devices.cpp:237-280):
+/// the `\\?\` prefix matches case-insensitively with `/` folded to `\`, the
+/// name keeps no trailing `:` or `\`, and the comparison is ASCII-uppercase.
+/// Only the five names this layer models classify; any other `\\?\` name
+/// falls through to the regular path, as it always answered.
+fn classify_device(name: &str) -> Option<DeviceKind> {
+    let mut folded = String::with_capacity(name.len());
+    for ch in name.chars() {
+        folded.push(if ch == '/' { '\\' } else { ch.to_ascii_uppercase() });
+    }
+    let dev = folded.strip_prefix("\\\\?\\")?.trim_end_matches(|c| c == ':' || c == '\\');
+    match dev {
+        "ARCH" => Some(DeviceKind::Arch),
+        "BACK" => Some(DeviceKind::Back),
+        "BAT" => Some(DeviceKind::Bat),
+        "FACTORY" => Some(DeviceKind::Factory),
+        "USB" => Some(DeviceKind::Usb),
+        _ => None,
+    }
+}
+
+/// Zero-fill `out[0..out_size]` (primeu2's per-kind default answer, e.g.
+/// refs/primeu2/PrimU/svc_devices.cpp:765-770).
+fn device_zero_fill(cpu: &mut Cpu, out: u32, out_size: u32) {
+    if out != 0 {
+        for i in 0..out_size {
+            cpu.bus.write8(out + i, 0);
+        }
+    }
+}
+
+/// The device answer table — `DeviceIoControl`'s whole behaviour. Every
+/// answer is a pure constant: no host state, no wall clock (spec §8.8). The
+/// shapes are the audit's measured ones (§3.1 rows 11-12: BACK 0x109 →
+/// `[out]=3` ret 1; FACTORY 0x100/0x101 → ret 1, 0x102 → zero-fill the whole
+/// output and report its size); ARCH and BAT follow the audit's PrimeShim
+/// column ([out]=0 and 4×3.0f); every unmeasured request keeps the
+/// references' own defaults. Returns `(ret, retlen)` in primeu2's Win32
+/// semantics (bytes written, 0-initialised, :629-630); primeshim overloads
+/// the same parameter with the driver status (refs/primeshim/src/device.c:168),
+/// which Brief 2's caller evidence may resolve.
+fn device_io_control(
+    st: &mut State,
+    cpu: &mut Cpu,
+    kind: DeviceKind,
+    request: u32,
+    out: u32,
+    out_size: u32,
+) -> (u32, u32) {
+    match kind {
+        DeviceKind::Back => match request {
+            // BACK 0x109: the maximum backlight level — [out]=3, retlen 4,
+            // ret 1 (refs/primeu2/PrimU/svc_devices.cpp:757-764, the boot's
+            // measured BACK call). The level/mode ladder around it keeps the
+            // reference's zero-fill default: no boot call reads it, and a
+            // tracked level would be invented state.
+            0x109 => {
+                if out != 0 && out_size >= 4 {
+                    cpu.bus.write32(out, BACKLIGHT_MAX_LEVEL);
+                    return (1, 4);
+                }
+                (1, 0)
+            }
+            _ => {
+                device_zero_fill(cpu, out, out_size);
+                (1, 0)
+            }
+        },
+        DeviceKind::Factory => match request {
+            // FACTORY 0x100 (mount): ret 1, nothing written
+            // (refs/primeu2/PrimU/svc_devices.cpp:960-967).
+            0x100 => (1, 0),
+            // FACTORY 0x101 (unmount): ret 1 (svc_devices.cpp:969-975).
+            0x101 => (1, 0),
+            // FACTORY 0x102 (the FRP read): the factory partition is empty,
+            // so the whole output is zero-filled and reported written
+            // (svc_devices.cpp:977-995 — `g_frp_data` empty ⇒ `*retlen =
+            // outSize`; the audit measured outSize = 1250).
+            0x102 => {
+                if out != 0 && out_size > 0 {
+                    device_zero_fill(cpu, out, out_size);
+                    return (1, out_size);
+                }
+                (1, 0)
+            }
+            _ => {
+                device_zero_fill(cpu, out, out_size);
+                (1, 0)
+            }
+        },
+        DeviceKind::Arch => match request {
+            // ARCH 0x100 (the arch info word) and 0x104/0x105 (the hardware
+            // revision): [out]=0, retlen 4, ret 1
+            // (refs/primeu2/PrimU/svc_devices.cpp:687-693,712-716; primeshim's
+            // arch driver writes the same 0 for any request,
+            // refs/primeshim/src/system_shim.c:967-980).
+            0x100 | 0x104 | 0x105 => {
+                if out != 0 && out_size >= 4 {
+                    cpu.bus.write32(out, 0);
+                    return (1, 4);
+                }
+                (1, 0)
+            }
+            _ => {
+                device_zero_fill(cpu, out, out_size);
+                (1, 0)
+            }
+        },
+        DeviceKind::Bat => {
+            // BAT: four float voltages of 3.0, any request
+            // (refs/primeshim/src/system_shim.c:947-964, with its EINVAL guard
+            // for a missing or too-small output). Primeu2 models a richer
+            // 16-byte status struct for 0x100 (svc_devices.cpp:641-669); the
+            // audit's table took primeshim's shape and no boot call measures
+            // either.
+            if out == 0 || out_size < 16 {
+                st.last_error = OS_ERR_INVALID_PARAM;
+                return (0, 0);
+            }
+            for i in 0..4 {
+                cpu.bus.write32(out + 4 * i, BATTERY_VOLTS.to_bits());
+            }
+            (1, 16)
+        }
+        DeviceKind::Usb => {
+            // USB on the PC host: primeshim's driver logs and answers 0 —
+            // there is no slave device to talk to
+            // (refs/primeshim/src/system_shim.c:932-940). Primeu2 models a
+            // connected controller (svc_devices.cpp:1039-1072); no boot call
+            // measures it, and the PC-host 0 is the honest answer for a
+            // layer with no host hardware.
+            (0, 0)
+        }
+    }
+}
+
 /// Resolved 32bpp surface inside guest DRAM for pixel/blit services.
 #[derive(Debug, Clone, Copy)]
 struct ResolvedSurface {
@@ -1038,6 +1226,13 @@ struct State {
     /// Next handle for a workspace-backed open (built-in entries keep their
     /// `0x1000 + index` handles; these start above that range).
     next_open_handle: u32,
+    /// Open `\\?\` kernel devices: (handle, kind). The boot opens three
+    /// (ARCH, BACK, FACTORY — the audit's §3.2 side-discovery 3), so the
+    /// table stays small; there is no cap to exhaust.
+    device_handles: Vec<(u32, DeviceKind)>,
+    /// Next device handle to mint: the device domain, `0xDEEF0001` upward
+    /// ([`DEVICE_HANDLE_BASE`], primeu2's reservation and order).
+    next_device_handle: u32,
     /// Live directory enumerations (`_wfindfirst`), bounded by
     /// [`FIND_HANDLE_CAP`].
     find_handles: Vec<FindHandle>,
@@ -1090,6 +1285,8 @@ impl State {
             files: Vec::new(),
             open_files: Vec::new(),
             next_open_handle: 0x2000,
+            device_handles: Vec::new(),
+            next_device_handle: DEVICE_HANDLE_BASE + 1,
             find_handles: Vec::new(),
             next_find_slot: 1,
             debug_log: Vec::new(),
@@ -2008,6 +2205,8 @@ mod s {
     pub const FIND_CLOSE: u32 = 0x100da;
     // stream I/O over the attached workspace VFS
     pub const CREATE_FILE: u32 = 0x102a7;
+    pub const DEVICE_IO_CONTROL: u32 = 0x102ac;
+    pub const CLOSE_HANDLE: u32 = 0x102ad;
     pub const WMKDIR: u32 = 0x10277;
 }
 
@@ -3695,6 +3894,19 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                 st.last_error = OS_ERR_FILE_NOT_FOUND;
                 return (0, true);
             }
+            // The `\\?\` kernel devices resolve before the workspace lookup:
+            // the boot's CreateFile calls are all device names (the audit's
+            // §3.2 side-discovery 3), and the device handle — primeu2's
+            // domain, fresh per open, access ignored
+            // (refs/primeu2/PrimU/svc_devices.cpp:394-411) — is what makes
+            // the later DeviceIoControl and CloseHandle calls resolvable.
+            if let Some(kind) = classify_device(&path) {
+                let handle = st.next_device_handle;
+                st.next_device_handle = st.next_device_handle.wrapping_add(1);
+                st.device_handles.push((handle, kind));
+                st.last_error = OS_ERR_OK;
+                return (handle, true);
+            }
             let key = normalise_path(&path);
             if let Some(open) = st.open_files.iter().find(|f| f.path == key) {
                 st.last_error = OS_ERR_OK;
@@ -3711,6 +3923,65 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             st.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
             st.last_error = OS_ERR_OK;
             (handle, true)
+        }
+        s::DEVICE_IO_CONTROL => {
+            // SDKLIB_DeviceIoControl(handle, request, input, input_size,
+            // output, output_size, result, overlapped) — the 8-argument
+            // shape both references bind (refs/primeshim/src/system_shim.c:1022-1037,
+            // refs/primeu2/PrimU/svc_devices.cpp:627). The handle resolves to
+            // its device kind and the answer table does the rest; an
+            // unresolvable handle is the one error both references answer
+            // with 0 (primeu2's "Invalid handle" at :631-638, primeshim's
+            // EBADF at device.c:150-156), reported through `st.last_error`.
+            let out = arg(cpu, sp, 4);
+            let out_size = arg(cpu, sp, 5);
+            let retlen = arg(cpu, sp, 6);
+            let kind = match st.device_handles.iter().find(|(h, _)| *h == a0) {
+                Some(&(_, kind)) => kind,
+                None => {
+                    st.last_error = OS_ERR_INVALID_HANDLE;
+                    if retlen != 0 {
+                        cpu.bus.write32(retlen, 0);
+                    }
+                    return (0, true);
+                }
+            };
+            let (value, written) =
+                device_io_control(st, cpu, kind, a1, out, out_size);
+            if retlen != 0 {
+                cpu.bus.write32(retlen, written);
+            }
+            (value, true)
+        }
+        s::CLOSE_HANDLE => {
+            // SDKLIB_CloseHandle(handle) — the references disagree and
+            // primeu2's shape is the implemented one (the plan's ruling): 1
+            // for a handle it held, 0 for anything else
+            // (refs/primeu2/PrimU/svc_devices.cpp:1177-1197, which also
+            // treats 0 and INVALID_HANDLE_VALUE as invalid before the
+            // lookup). PrimeShim routes to device_close
+            // (refs/primeshim/src/system_shim.c:1040-1043), whose
+            // device.c:182-205 answers the same 1/0 by slot membership —
+            // the audit's row 12 note ("0 or -1") reads the errno, not the
+            // return. Brief 2's caller disassembly may flip this.
+            if a0 == 0 || a0 == u32::MAX {
+                return (0, true);
+            }
+            if let Some(pos) = st.device_handles.iter().position(|(h, _)| *h == a0) {
+                st.device_handles.remove(pos);
+                return (1, true);
+            }
+            // File handles close through the existing open-file bookkeeping
+            // (primeu2 keeps its file entries in the same table,
+            // refs/primeu2/PrimU/svc_devices.cpp:1185-1191); this layer's
+            // `_CloseFile` arm keeps the same 1/0 answers.
+            match st.open_files.iter().position(|f| f.handle == a0) {
+                Some(pos) => {
+                    st.open_files.remove(pos);
+                    (1, true)
+                }
+                None => (0, true),
+            }
         }
 
         // ---- directory enumeration over the attached workspace -----------
@@ -3995,7 +4266,9 @@ pub fn state(number: u32) -> ServiceState {
         s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
         s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
         s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1173 (_filesize answers the open file's size; workspace-backed entries carry the file's real length, built-in entries 0)" },
-        s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; we open the workspace VFS's file as primeu2's regular-file CreateFile does, refs/primeu2/PrimU/svc_devices.cpp:392 — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention)" },
+        s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; the \\\\?\\ kernel devices — ARCH/BACK/BAT/FACTORY/USB, classified as primeu2 does, refs/primeu2/PrimU/svc_devices.cpp:237-280,394-411 — answer a device handle from primeu2's 0xDEEF0000 domain before the workspace lookup) and the regular path opens the workspace VFS's file as primeu2's CreateFile does (svc_devices.cpp:392) — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention" },
+        s::DEVICE_IO_CONTROL => Ported { reference: "refs/primeu2/PrimU/svc_devices.cpp:627-1037 (BACK 0x109 → [out]=3 retlen 4 ret 1 at :757-764; FACTORY 0x100/0x101 → ret 1 at :960-975, 0x102 → zero-fill + retlen=outSize at :977-995; ARCH 0x100/0x104/0x105 → [out]=0 retlen 4 ret 1 at :687-693,712-716; per-kind zero-fill defaults; invalid handle → 0 at :631-638) and refs/primeshim/src/system_shim.c:1022-1038 with device.c:139-177 (ARCH [out]=0, BAT 4×3.0f at system_shim.c:947-964 with its EINVAL guard, BACK/FACTORY compat → 1 at :995-1004, EBADF → 0 for an invalid handle) — all answers pure constants per spec §8.8" },
+        s::CLOSE_HANDLE => Ported { reference: "refs/primeu2/PrimU/svc_devices.cpp:1177-1197 (1 for a handle it held, 0 for anything else; 0 and INVALID_HANDLE_VALUE invalid before the lookup) — the implemented shape; refs/primeshim/src/system_shim.c:1040-1043 routes to device_close (device.c:182-205), which answers the same 1/0 by slot membership, so the audit's row-12 note (\"0 or -1\") reads the errno, not the return; the disagreement is recorded for Brief 2's caller-disassembly resolution" },
 
         _ => Unimplemented { reason: "no implementation yet" },
     }
