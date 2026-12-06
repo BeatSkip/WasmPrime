@@ -11,3 +11,5 @@ comes from. Both dump files were produced by the CLI on `firmware/armfir-2025-15
 
 Neither dump file is imported by anything. Add a date and the command that
 produced any new dump here rather than in a crate root.
+| `2026-12-06-p2-timer-research-notes.md` | the P2 pre-plan research: PrimeShim's timer model (TCNTO4 synthesized down-counter, 80 µs/tick, callback cadence), the measured root cause of the 0x34600000 sweep (GetSysTime 4-byte stride), and the cmp-disasm proposals that became 239db9a/45c5581 |
+| `2026-12-06-p3-lcd-research-notes.md` | the P3 pre-plan research: LCD pane layout (one contiguous guest allocation per pane, LCD_MAGIC 0x14 at +0x100, pixels at +0x114), the SetSupportDoubleLCD flag, and the headless pixel-path test plan |
