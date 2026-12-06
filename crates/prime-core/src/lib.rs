@@ -10,6 +10,7 @@ pub mod feed;
 pub mod loader;
 pub mod soc;
 pub mod svc;
+pub mod timer;
 pub mod vfs;
 
 pub use bus::{Bus, FirstTouch};
