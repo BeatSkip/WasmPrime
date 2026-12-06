@@ -134,9 +134,17 @@
 //! 0x10038 lcalloc             (n,size) → n*size zeroed bytes
 //! 0x10039 lrealloc            (ptr,size) → resized block, old bytes preserved
 //! 0x1003a _lfree              (ptr) → ptr; last block rolls the bump pointer back
-//! 0x100a5 GetSysTime          (struct*) → struct*, 8 u16 fields (see below)
+//! 0x100a5 GetSysTime          (struct*) → struct*, 8 consecutive u16 fields
+//!                              (2-byte stride), from the feed's rtc_epoch_secs
+//!                              (see below)
 //! 0x100a9 GetLanguageType     () → 1 (English), a plain setting
-//! 0x10119 GetCurrentPathA     () → pointer to "A:\\" (ASCII), stable
+//! 0x100c1 GetMasterIDInfo     (info*) → 0; the 172-byte identity block: version
+//!                              at +0x28, the feed's serial as a string at +0x3a,
+//!                              u16 1s at +0x6e/+0x70
+//! 0x100eb FSGetDiskRoomState  (unk0, info*) → 0; the free u32 at info+52 is
+//!                              the attached workspace's measurement (0 with none)
+//! 0x10119 GetCurrentPathA     () → pointer to the settings' current_path (ASCII),
+//!                              stable
 //! 0x10145 AllocBlock          (size) → same as lmalloc (name-only evidence:
 //!                              the reversed prototype is unknown)
 //! ```
@@ -170,25 +178,52 @@
 //! 0x100ec _OpenFile           (path,mode) → handle 0x1000+index for the built-in
 //!                              table, 0 (and last error 0x02) otherwise
 //! 0x100ef _CloseFile          (handle) → 1, releases the handle
-//! 0x100cb _filesize           (handle) → size (0: the table carries no bytes)
-//! 0x100f0 _ReadFile           (handle,buf,n) → 0 bytes: every file is empty
+//! 0x100cb _filesize           (handle) → the open file's size (real bytes for
+//!                              workspace files, 0 for built-in entries)
+//! 0x100f0 _ReadFile           (handle,buf,n) → n bytes copied from the cursor,
+//!                              which advances; 0 at EOF
+//! 0x102a7 CreateFile          (name,…) → a handle onto the workspace VFS's
+//!                              file (0 when the file or the workspace is
+//!                              absent)
 //! 0x100e3 _agetcurdir         (buf,len) → writes "A:\", returns the length
+//! 0x10270 _wfindfirst         (UTF16 pattern, ctx*, attrib_mask) → 0 when the
+//!                              first match was written into the context, -1
+//!                              when the directory or pattern yields nothing.
+//!                              The context's opaque word (+0x00) carries an
+//!                              emulator-side index — never the host `DIR*`
+//!                              the reference stores there.
+//! 0x10271 _wfindnext          (ctx*) → 0 on the next match, -1 when the
+//!                              enumeration is exhausted. Names are reported
+//!                              through guest buffers the layer owns: a
+//!                              generated 8.3 short name plus the full long
+//!                              name in UTF-16, so what the guest reads back
+//!                              is always a name `Vfs::resolve` accepts.
+//! 0x10277 _wmkdir             (wide path) → 0 / -1: one level in the attached
+//!                              workspace, so the OS's own directory writes
+//!                              survive within a boot
 //! ```
 //!
 //! ## The file table, honestly
 //!
-//! `prime-core` compiles for wasm, so the service layer cannot read host files:
-//! the seam has no byte source. `_OpenFile` therefore serves a tiny in-RAM table
-//! (the drive root, `DUMMY.DAT`, `WINDOW`, `WINDOW\SYSTEM`, `SDKLIB.DLL`) whose
-//! entries all have length 0, which is enough for the firmware's probes to take
-//! its "opened it, it is empty" paths instead of dereferencing a NULL handle.
-//! Plumbing real bytes in needs an accessor on `Bus`/`Soc` (not this file).
+//! `prime-core` compiles for wasm, so the service layer cannot read host files
+//! at *runtime*: the byte source is the workspace, loaded once by the driver
+//! ([`attach_workspace`], `Vfs::from_dir` at attach time) and owned by the
+//! service layer from then on. `_OpenFile` and `CreateFile` resolve the path
+//! against it and keep the real bytes in an emulator-side [`OpenFile`]; with
+//! no workspace attached, `_OpenFile` falls back to a tiny in-RAM table (the
+//! drive root, `DUMMY.DAT`, `WINDOW`, `WINDOW\SYSTEM`, `SDKLIB.DLL`) whose
+//! entries all have length 0, which is enough for the firmware's probes to
+//! take its "opened it, it is empty" paths instead of dereferencing a NULL
+//! handle — and keeps a no-workspace boot on exactly the paths it always
+//! took. The find services answer their error contract (`-1`) instead.
 //!
 //! `GetSysTime` fills the 16-byte struct `{Year,Month,DayOfWeek,Day,Hour,
-//! Minute,Second,Milliseconds}` (all `u16`) from a deterministic virtual clock:
-//! the firmware build date 2025-01-31 12:00:00 plus one millisecond per 1000
-//! executed instructions plus accumulated `OSSleep` time. Deterministic output
-//! keeps traces reproducible; nothing reads the host clock.
+//! Minute,Second,Milliseconds}` — eight *consecutive* `u16` fields, 2-byte
+//! stride, the shape both references define — from a deterministic virtual
+//! clock: the feed's `rtc_epoch_secs` (the firmware build date 2025-01-31
+//! 12:00:00 by default) plus one millisecond per 1000 executed instructions
+//! plus accumulated `OSSleep` time. Deterministic output keeps traces
+//! reproducible; nothing reads the host clock.
 //!
 //! # Reporting
 //!
@@ -201,6 +236,7 @@
 //! ```
 
 use crate::cpu::Cpu;
+use crate::vfs::{Entry, Vfs};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,6 +286,38 @@ const APPLET_INFO_SIZE: u32 = 0x84;
 const PROCESS_DESC_SIZE: u32 = 152;
 /// `_OpenFile` failure code we report (`OS_ERR_FILE_NOT_FOUND`).
 const OS_ERR_FILE_NOT_FOUND: u32 = 0x02;
+
+/// `find_context_t` size in bytes (refs/primeshim/src/filesystem.c:400-471:
+/// opaque words +0x00/+0x04, `filename_lfn` +0x08, `filename` +0x0c,
+/// `filename2_alt` +0x10, `size` +0x14, mtime/btime/atime +0x18/+0x1c/+0x20,
+/// `attrib_mask` +0x24, `attrib` +0x25).
+const FIND_CONTEXT_SIZE: u32 = 0x28;
+/// FAT attribute: the entry is a directory (refs/primeshim/src/filesystem.c:407).
+const ATTR_DIR: u32 = 0x10;
+/// Live `_wfindfirst` enumerations allowed. The reference keeps a host `DIR*`
+/// per scan and closes it in `_findclose`; this layer has no close arm yet,
+/// so the cap is what keeps a hammering boot bounded (its census run leans on
+/// these two services for 82% of its calls at 2M steps).
+const FIND_HANDLE_CAP: usize = 32;
+/// Guest bytes reserved per find handle for the generated 8.3 short name.
+const FIND_SFN_BYTES: u32 = 16;
+/// Guest bytes reserved per find handle for the UTF-16 long name and its
+/// `char*` mirror: `DOS_PATHNAME_MAX` leaves room for any single component
+/// twice over, so the longest workspace name (26 characters) fits easily.
+const FIND_LFN_BYTES: u32 = (DOS_PATHNAME_MAX * 2) as u32;
+/// `MASTER_ID_INFO` block size: 172 bytes (`//length 172`,
+/// refs/primeshim/src/system_shim.c:789; the same size is static-asserted in
+/// refs/primeu2/PrimU/svc_devices.cpp:83).
+const MASTER_ID_SIZE: u32 = 172;
+/// Offset of the version string inside the identity block (`a3`,
+/// refs/primeshim/src/system_shim.c:778).
+const MASTER_ID_VERSION_AT: u32 = 0x28;
+/// Offset of the serial string inside the identity block (`a5`,
+/// refs/primeshim/src/system_shim.c:780).
+const MASTER_ID_SERIAL_AT: u32 = 0x3a;
+/// The version string the reference fills and marks "in use"
+/// (refs/primeshim/src/system_shim.c:793).
+const MASTER_ID_VERSION: &str = "V0.050.640";
 
 /// `THREAD_PRIORITY_NORMAL` (primeu2 common.h).
 const THREAD_PRIORITY_NORMAL: u32 = 8;
@@ -455,10 +523,227 @@ pub fn report() -> String {
     out
 }
 
-/// Forget all service state (counters, objects, arena). Call this when a
+// ---------------------------------------------------------------------------
+// Service state census
+// ---------------------------------------------------------------------------
+
+/// Provenance of one SDKLIB service, as the parity gate counts it.
+///
+/// The states follow the plan's service model. `Ported` is behaviour whose
+/// observable effect matches a reference implementation (a bare `return 0`
+/// stub counts: reproducing it is a port, never a derivation). `Invented` is
+/// an emulator-side answer no reference defines — a serial core has no host
+/// clock, scheduler or disk — with the reference that defines the *slot*
+/// cited. `Derived` is reserved for behaviour read out of the firmware itself
+/// (plan P7): nothing is `Derived` yet, and the gate prints that honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    /// Derived from evidence in the firmware image (plan P7, none yet).
+    Derived { evidence: &'static str },
+    /// Reproduced from a reference implementation (PrimeShim / PrimU2).
+    Ported { reference: &'static str },
+    /// Our answer; `reference` names the slot the reference leaves open.
+    Invented { reference: &'static str },
+    /// Counted by [`dispatch`] but not implemented in `invoke` yet.
+    Unimplemented { reason: &'static str },
+    /// The firmware has not called this number in this boot. [`usage`] only
+    /// records called numbers, so [`census`] never emits this state; it
+    /// exists so the model can name every number (the wasm ABI exposes it).
+    Unreached,
+}
+
+impl std::fmt::Display for ServiceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceState::Derived { evidence } => write!(f, "Derived({evidence})"),
+            ServiceState::Ported { reference } => write!(f, "Ported({reference})"),
+            ServiceState::Invented { reference } => write!(f, "Invented({reference})"),
+            ServiceState::Unimplemented { reason } => write!(f, "Unimplemented({reason})"),
+            ServiceState::Unreached => write!(f, "Unreached"),
+        }
+    }
+}
+
+/// One row of the service census: a reached number, its provenance, and how
+/// hard the firmware leaned on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CensusRow {
+    /// SDKLIB number as issued by the firmware (`0x10008` …).
+    pub number: u32,
+    /// Symbol from `refs/primeshim/tools/interruptmap.txt`.
+    pub name: &'static str,
+    /// Where the behaviour comes from ([`state`]).
+    pub state: ServiceState,
+    /// Times the firmware called it in this boot.
+    pub count: u32,
+    /// `pc` of the first call (the veneer, i.e. the `svc` instruction).
+    pub first_pc: u32,
+}
+
+impl std::fmt::Display for CensusRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "0x{:05x} {:<32} x{:<6} first@0x{:08x}  {}",
+            self.number, self.name, self.count, self.first_pc, self.state
+        )
+    }
+}
+
+/// The parity gate over a census: what the firmware reached, and how much of
+/// that is modelled, ported, or invented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GateStatus {
+    /// Distinct services the firmware called.
+    pub reached: usize,
+    /// Reached but only counted — the wall list. The gate target is zero.
+    pub unimplemented: usize,
+    pub ported: usize,
+    pub invented: usize,
+    /// Reserved for plan P7 (evidence from the firmware image); zero today.
+    pub derived: usize,
+}
+
+/// Every service the firmware has called in this boot, joined with its
+/// [`ServiceState`], in first-hit order (the same order as [`usage`]).
+pub fn census() -> Vec<CensusRow> {
+    usage()
+        .into_iter()
+        .map(|u| CensusRow {
+            number: u.number,
+            name: u.name,
+            state: state(u.number),
+            count: u.count,
+            first_pc: u.first_pc,
+        })
+        .collect()
+}
+
+/// Count a census into the parity gate.
+fn gate_of(rows: &[CensusRow]) -> GateStatus {
+    let mut g = GateStatus { reached: rows.len(), ..GateStatus::default() };
+    for row in rows {
+        match row.state {
+            ServiceState::Derived { .. } => g.derived += 1,
+            ServiceState::Ported { .. } => g.ported += 1,
+            ServiceState::Invented { .. } => g.invented += 1,
+            ServiceState::Unimplemented { .. } => g.unimplemented += 1,
+            ServiceState::Unreached => {}
+        }
+    }
+    g
+}
+
+/// The parity gate over the current boot: how many services the firmware
+/// reached, how many are still unimplemented, and the Ported/Invented
+/// distribution. The plan's gate is zero `unimplemented` among `reached`.
+pub fn gate() -> GateStatus {
+    gate_of(&census())
+}
+
+/// Human census table plus the parity gate line.
+///
+/// ```ignore
+/// println!("{}", prime_core::svc::census_report());
+/// ```
+pub fn census_report() -> String {
+    let rows = census();
+    let g = gate_of(&rows);
+    let mut out = format!("BESTA service census: {} reached, in first-hit order:\n", g.reached);
+    for row in &rows {
+        out.push_str("  ");
+        out.push_str(&row.to_string());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "parity gate: {} reached, {} unimplemented, {} ported, {} invented, {} derived\n",
+        g.reached, g.unimplemented, g.ported, g.invented, g.derived
+    ));
+    out
+}
+
+/// Forget all service state (counters, objects, arena) and every identity the
+/// caller pushed ([`set_settings`], [`attach_workspace`]). Call this when a
 /// driver boots a second image in the same process without a fresh `Cpu`.
 pub fn reset() {
-    STATE.with(|cell| cell.borrow_mut().clear());
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.clear();
+        st.settings = Settings::default();
+    });
+    WORKSPACE.with(|cell| *cell.borrow_mut() = None);
+}
+
+// ---------------------------------------------------------------------------
+// Machine identity (the feed's half of the service state)
+// ---------------------------------------------------------------------------
+
+/// The machine identity a feed drives: the clock's starting instant, the
+/// master-ID serial, the working directory, and the timer ratio.
+///
+/// Everything here is *input*, pushed before the first instruction
+/// (`Feed::apply_to_svc` → [`set_settings`]); the layer never invents it and
+/// never reads the host for it. [`Default`] is the pinned set
+/// `Feed::default_for_boot()` records, so an unflagged boot and a default-feed
+/// boot answer identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// RTC epoch the guest's clock starts at (epoch seconds, UTC).
+    pub rtc_epoch_secs: u32,
+    /// Master-ID serial the guest reads back.
+    pub serial: u32,
+    /// The guest's working directory (`GetCurrentPathA`), ASCII.
+    pub current_path: &'static str,
+    /// Instructions per tick — the recorded timer ratio. No timer peripheral
+    /// exists yet, so the clock advances by the pinned 1 ms per 1000
+    /// instructions and this field waits for the day one does.
+    pub ticks_per_step: u32,
+}
+
+impl Default for Settings {
+    /// The pinned constants `Feed::default_for_boot()` records: one definition
+    /// in `feed.rs`, reused here, so the defaults and the feed cannot drift.
+    fn default() -> Self {
+        Settings {
+            rtc_epoch_secs: crate::feed::RTC_EPOCH_SECS,
+            serial: crate::feed::SERIAL,
+            current_path: crate::feed::CURRENT_PATH,
+            // One tick per instruction: the identity ratio (feed.rs).
+            ticks_per_step: 1,
+        }
+    }
+}
+
+/// Set the machine identity the service layer answers with.
+///
+/// Cheap and idempotent. Survives the per-boot wipe [`State::sync`] performs —
+/// it is an input to a boot, not output of one, and callers push it before
+/// the first instruction. [`reset`] puts it back to [`Settings::default`].
+pub fn set_settings(s: Settings) {
+    STATE.with(|cell| cell.borrow_mut().settings = s);
+}
+
+/// Does the attached workspace contain directory `dos_path`? False when no
+/// tree is attached — the same honest answer the arms give.
+///
+/// Answered through the public `Vfs` surface only (the parent's listing), so
+/// this adds no new `Vfs` method.
+pub fn workspace_contains_dir(dos_path: &str) -> bool {
+    let Some((parent, name)) = dos_path.rsplit_once('\\') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    WORKSPACE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or(false, |vfs| {
+                vfs.list(&format!("{parent}\\"), name)
+                    .iter()
+                    .any(|entry| entry.is_dir && entry.name_str().eq_ignore_ascii_case(name))
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +775,59 @@ struct Queue {
     capacity: u32,
 }
 
+/// One live directory enumeration, kept emulator side. The guest context
+/// holds only this handle's index — never a host pointer, the ruling that
+/// keeps `prime-core` wasm-clean and the guest RAM honest.
+///
+/// `entries` carries the **full** long name next to each [`Entry`]:
+/// `Entry::name` truncates at 12 bytes, but the context must report the whole
+/// name or the guest could never resolve the file it was told about (Batch
+/// B's review minor 8 — the truncated field is never fed back to
+/// `Vfs::resolve`).
+struct FindHandle {
+    /// The matched entries with their full long names, in list order.
+    entries: Vec<(String, Entry)>,
+    /// Index of the next entry to report (`_wfindnext` advances by one).
+    next: usize,
+    /// The directory that was listed, DOS form. Kept per the plan's struct —
+    /// the natural consumer is a future `_findclose`/report arm (the
+    /// reference's state carries the search path for the same reason,
+    /// refs/primeshim/src/filesystem.c:474-479).
+    #[allow(dead_code)]
+    dir: String,
+    /// Guest buffer for the 8.3 short name of the current match. Allocated
+    /// once per handle and rewritten per match: the reference frees and
+    /// re-allocates its strings every call, but nothing observable depends
+    /// on the address changing, and one buffer per handle keeps a long boot
+    /// bounded.
+    sfn_buf: u32,
+    /// Guest buffer for the UTF-16 long name of the current match.
+    lfn_buf: u32,
+    /// Guest buffer for the long-name mirror (`filename2_alt`).
+    alt_buf: u32,
+    /// The caller's attribute mask, echoed into the context at +0x24 as
+    /// primeu2 does (refs/primeu2/PrimU/svc_filesystem.cpp:715).
+    attrib_mask: u32,
+}
+
+/// One open file, emulator side: the guest holds `handle`, the bytes live
+/// here. `bytes` came either from the attached workspace ([`attach_workspace`])
+/// or from the byte-less built-in table; `pos` is the read cursor
+/// (`_ReadFile` copies from it and advances it,
+/// refs/primeshim/src/filesystem.c:1586).
+pub struct OpenFile {
+    /// The handle the guest sees (`0x1000 + index` for built-in entries,
+    /// `0x2000 + n` upward for workspace files).
+    pub handle: u32,
+    /// The file's normalised DOS path — also the dedup key: opening the same
+    /// path twice yields the same handle, as this layer always has.
+    pub path: String,
+    /// The file's contents; empty for built-in table entries.
+    pub bytes: Vec<u8>,
+    /// Read position, advanced by this module's `_ReadFile` arm.
+    pub pos: usize,
+}
+
 struct State {
     generation: u32,
     arena_start: u32,
@@ -517,12 +855,20 @@ struct State {
     strings: Vec<(u32, u32)>,
     /// Virtual milliseconds accumulated by `OSSleep`.
     slept_ms: u64,
-    /// Tiny in-RAM file table: `(normalised name, size)`. No bytes: the crate
-    /// stays pure so it can also be compiled to wasm, so a real byte source has
-    /// to be plumbed through the seam before files can carry contents.
+    /// Tiny in-RAM file table: `(normalised name, size)`. This is the
+    /// no-workspace fallback — entries exist so the firmware's probes take
+    /// their "opened it, it is empty" paths; the size is always 0 because the
+    /// bytes, when there are any, come from the attached workspace instead.
     files: Vec<(String, u32)>,
-    /// Open file handles: `(handle, file index, position)`.
-    open_files: Vec<(u32, usize, u32)>,
+    /// Open files: the guest's handle, the path it was opened by, its bytes
+    /// (empty for built-in table entries), and the read cursor.
+    open_files: Vec<OpenFile>,
+    /// Next handle for a workspace-backed open (built-in entries keep their
+    /// `0x1000 + index` handles; these start above that range).
+    next_open_handle: u32,
+    /// Live directory enumerations (`_wfindfirst`), bounded by
+    /// [`FIND_HANDLE_CAP`].
+    find_handles: Vec<FindHandle>,
     /// Format strings seen by `WriteComDebugMsg`, newest last (max 8).
     debug_log: Vec<String>,
     /// Stable 152-byte process descriptor from `ProgramIsRunningA`.
@@ -533,6 +879,8 @@ struct State {
     slots: Vec<SlotFill>,
     /// Monotonic call counter, used to order `recent`.
     call_seq: u32,
+    /// Machine identity pushed before the boot (`set_settings`).
+    settings: Settings,
 }
 
 impl State {
@@ -560,17 +908,29 @@ impl State {
             slept_ms: 0,
             files: Vec::new(),
             open_files: Vec::new(),
+            next_open_handle: 0x2000,
+            find_handles: Vec::new(),
             debug_log: Vec::new(),
             process_desc: 0,
             recent: VecDeque::new(),
             slots: Vec::new(),
             call_seq: 0,
+            settings: Settings::default(),
         }
     }
 
     fn clear(&mut self) {
-        let keep_gen = std::mem::replace(self, State::new());
-        self.generation = keep_gen.generation;
+        // The identity inputs — the settings here, the attached workspace in
+        // its own thread-local this type never touches — are pushed *before*
+        // a boot, so a new `Cpu` in the same process must not forget them
+        // (`sync` runs this on the first dispatch, which is exactly when
+        // `Feed::apply_to_svc` has already run). Everything else is per-boot
+        // output and starts empty.
+        let generation = self.generation;
+        let settings = self.settings;
+        *self = State::new();
+        self.generation = generation;
+        self.settings = settings;
     }
 
     fn usage(&self) -> Vec<ServiceUse> {
@@ -704,8 +1064,36 @@ impl State {
         addr
     }
 
-    /// Look up (or lazily open) a file in the built-in table.
+    /// Look up (or lazily open) a file: the attached workspace first, then the
+    /// byte-less built-in table.
+    ///
+    /// The reference opens the real file (`_OpenFile`,
+    /// refs/primeshim/src/filesystem.c:1450) and sizes it from the stream; with
+    /// a workspace attached we do exactly that, with the VFS as the byte
+    /// source. Without one, the built-in table keeps the old behaviour (the
+    /// entry exists, its length is 0) so the no-workspace boot takes the same
+    /// paths it always did.
     fn open_file(&mut self, name: &str) -> u32 {
+        let key = normalise_path(name);
+        // One open file per path, whichever source served it: a second open
+        // of the same file returns the first handle (and its cursor).
+        if let Some(open) = self.open_files.iter().find(|f| f.path == key) {
+            return open.handle;
+        }
+        let bytes = WORKSPACE
+            .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(name)));
+        if let Some(bytes) = bytes {
+            let handle = self.next_open_handle;
+            self.next_open_handle += 1;
+            self.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
+            return handle;
+        }
+        self.open_builtin(&key)
+    }
+
+    /// Open an entry of the byte-less built-in table (see the module docs):
+    /// no workspace is attached, or the workspace does not know the name.
+    fn open_builtin(&mut self, key: &str) -> u32 {
         if self.files.is_empty() {
             // What the shim's runtime supplies, minus the bytes: the firmware
             // needs the current directory and its data file to exist so that
@@ -720,25 +1108,22 @@ impl State {
                 self.files.push((name.to_string(), size));
             }
         }
-        let key = normalise_path(name);
-        let index = match self.files.iter().position(|(n, _)| *n == key) {
+        let index = match self.files.iter().position(|(n, _)| n == key) {
             Some(index) => index,
             None => return 0,
         };
-        if let Some((handle, _, _)) = self.open_files.iter().find(|(_, i, _)| *i == index) {
-            return *handle;
-        }
         let handle = 0x1000 + index as u32;
-        self.open_files.push((handle, index, 0));
+        self.open_files.push(OpenFile { handle, path: key.to_string(), bytes: Vec::new(), pos: 0 });
         handle
     }
 
+    /// The open file's size: the real byte count for workspace files, 0 for
+    /// built-in entries (`_filesize`, refs/primeshim/src/filesystem.c:1173).
     fn file_size(&self, handle: u32) -> u32 {
         self.open_files
             .iter()
-            .find(|(h, _, _)| *h == handle)
-            .and_then(|(_, index, _)| self.files.get(*index))
-            .map(|(_, size)| *size)
+            .find(|f| f.handle == handle)
+            .map(|f| f.bytes.len() as u32)
             .unwrap_or(0)
     }
 
@@ -851,6 +1236,34 @@ impl State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::new());
+}
+
+thread_local! {
+    /// The workspace the filesystem services serve: loaded once by the driver
+    /// ([`Vfs::from_dir`]) and owned by the service layer from
+    /// [`attach_workspace`] on. `None` means no disks are attached and every
+    /// filesystem service answers its error contract — never the host.
+    static WORKSPACE: RefCell<Option<Vfs>> = RefCell::new(None);
+}
+
+/// Attach (or replace) the workspace the filesystem services serve.
+///
+/// The walk into the host tree happens once, here, at attach time; from this
+/// point on the service arms only ever read the loaded value. A boot does not
+/// clear it (it is the machine's disks, not per-boot accounting), so a driver
+/// attaches once and boots.
+pub fn attach_workspace(vfs: Vfs) {
+    WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
+}
+
+/// Live directory enumerations (`_wfindfirst` handles), for tests and reports.
+pub fn find_handles() -> usize {
+    STATE.with(|cell| cell.borrow().find_handles.len())
+}
+
+/// Files currently open through the service layer, for tests and reports.
+pub fn open_file_count() -> usize {
+    STATE.with(|cell| cell.borrow().open_files.len())
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +1412,7 @@ mod s {
     pub const LFREE: u32 = 0x1003a;
     pub const GET_SYS_TIME: u32 = 0x100a5;
     pub const GET_LANGUAGE_TYPE: u32 = 0x100a9;
+    pub const GET_MASTER_ID_INFO: u32 = 0x100c1;
     pub const GET_CURRENT_PATH_A: u32 = 0x10119;
     pub const ALLOC_BLOCK: u32 = 0x10145;
     // boot-path services discovered by measurement (see the module docs)
@@ -1006,6 +1420,7 @@ mod s {
     pub const AFN_SPLIT: u32 = 0x100c5;
     pub const AFN_MERGE: u32 = 0x100c6;
     pub const AGETCURDIR: u32 = 0x100e3;
+    pub const FS_GET_DISK_ROOM_STATE: u32 = 0x100eb;
     pub const OPEN_FILE: u32 = 0x100ec;
     pub const CLOSE_FILE: u32 = 0x100ef;
     pub const READ_FILE: u32 = 0x100f0;
@@ -1016,6 +1431,12 @@ mod s {
     pub const WRITE_COM_DEBUG_MSG: u32 = 0x102a1;
     pub const FIND_RESOURCE_W: u32 = 0x10293;
     pub const FREE_LIBRARY: u32 = 0x10297;
+    // directory enumeration over the attached workspace VFS
+    pub const FIND_FIRST: u32 = 0x10270;
+    pub const FIND_NEXT: u32 = 0x10271;
+    // stream I/O over the attached workspace VFS
+    pub const CREATE_FILE: u32 = 0x102a7;
+    pub const WMKDIR: u32 = 0x10277;
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -1072,6 +1493,63 @@ fn normalise_path(path: &str) -> String {
         out.pop();
     }
     out
+}
+
+// ---- UTF-16 paths and the virtual clock -----------------------------
+
+/// Read a NUL-terminated UTF-16LE guest string (a DOS wide path), bounded by
+/// `max_units` code units. The `_w*` services take wide strings
+/// (refs/primeshim/src/filesystem.c:1007, `_wfindfirst`'s pattern at :1023);
+/// lossy decoding is deterministic — the alternative (an error on unpaired
+/// surrogates) is a panic vector the guest should not hold.
+fn read_utf16(cpu: &mut Cpu, addr: u32, max_units: usize) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        let unit = (cpu.bus.read16(addr + 2 * i as u32) & 0xffff) as u16;
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// The 8 `SystemTime` fields for `epoch_ms` milliseconds since 1970-01-01 UTC.
+///
+/// Pure integer arithmetic — Howard Hinnant's `civil_from_days` — because the
+/// crate allows no calendar crate and no host clock: the same feed must give
+/// the same answers on every host. Day of week follows `tm_wday`
+/// (`localtime`'s convention, Sunday = 0), which is what both references fill
+/// (refs/primeshim/src/system_shim.c:291, refs/primeu2/PrimU/svc_system.cpp:326).
+fn system_time_fields(epoch_ms: u64) -> [u16; 8] {
+    let days = (epoch_ms / 86_400_000) as i64;
+    let secs_of_day = epoch_ms % 86_400_000 / 1000;
+    // civil_from_days: days since 1970-01-01 → (year, month 1..=12, day 1..=31).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);                                  // [0, 146_096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);                // [0, 365]
+    let mp = (5 * doy + 2) / 153;                                     // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1;                           // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };                // [1, 12]
+    let year = year + i64::from(month <= 2);
+    // 1970-01-01 was a Thursday; `tm_wday` numbers Sunday 0.
+    let dow = (days + 4).rem_euclid(7);
+    [
+        year as u16,
+        month as u16,
+        dow as u16,
+        day as u16,
+        (secs_of_day / 3600) as u16,
+        (secs_of_day / 60 % 60) as u16,
+        (secs_of_day % 60) as u16,
+        (epoch_ms % 1000) as u16,
+    ]
 }
 
 // ---- DOS 8.3 name split / merge (refs/primeshim/src/filesystem.c) -------
@@ -1168,6 +1646,115 @@ fn afn_merge(cpu: &mut Cpu, path: u32, drive: &str, dirname: &str, basename: &st
     }
     write_cstr(cpu, path, &out, DOS_PATHNAME_MAX);
     result
+}
+
+/// Generate the 8.3 short name for a long name, as the reference does for the
+/// find context's `filename` field: upper-case ASCII alphanumerics only, 8/3
+/// caps, `~1` when the base was cut (`generate_8_3_name`,
+/// refs/primeshim/src/filesystem.c:744).
+///
+/// One divergence, ruled by the plan's own find test: primeshim formats through
+/// `sprintf("%-8s.%-3s")` and trims only the *trailing* spaces
+/// (refs/primeshim/src/filesystem.c:777-783), which leaves the interior
+/// padding in place (`SDKLIB  .DLL`); the test pins the compact form
+/// (`SDKLIB.DLL`), which is what primeu2's `create_sfn` produces
+/// (refs/primeu2/PrimU/svc_filesystem.cpp:498). We generate compact names
+/// and keep the tilde rule.
+fn generate_8_3_name(lfn: &str) -> String {
+    let bytes = lfn.as_bytes();
+    // Split at the last dot, unless it is the leading character.
+    let (base, ext) = match bytes.iter().rposition(|b| *b == b'.') {
+        Some(dot) if dot > 0 => (&bytes[..dot], &bytes[dot + 1..]),
+        _ => (bytes, &bytes[..0]),
+    };
+    let mut sfn_base = [0u8; 9];
+    let mut j = 0usize;
+    for &b in base {
+        if j == 8 {
+            break;
+        }
+        let c = b.to_ascii_uppercase();
+        if c.is_ascii_alphanumeric() {
+            sfn_base[j] = c;
+            j += 1;
+        }
+    }
+    if base.len() > 8 {
+        // The reference overwrites positions 6 and 7 whatever they hold; when
+        // fewer alphanumerics survived, the C string ends first and the tilde
+        // is invisible. The NUL-aware view below reproduces exactly that.
+        sfn_base[6] = b'~';
+        sfn_base[7] = b'1';
+    }
+    let mut sfn_ext = [0u8; 4];
+    let mut j = 0usize;
+    for &b in ext {
+        if j == 3 {
+            break;
+        }
+        let c = b.to_ascii_uppercase();
+        if c.is_ascii_alphanumeric() {
+            sfn_ext[j] = c;
+            j += 1;
+        }
+    }
+    let cstr = |field: &[u8]| {
+        String::from_utf8_lossy(&field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())])
+            .into_owned()
+    };
+    let base_str = cstr(&sfn_base);
+    let ext_str = cstr(&sfn_ext);
+    if ext_str.is_empty() {
+        base_str
+    } else {
+        format!("{base_str}.{ext_str}")
+    }
+}
+
+/// Populate the guest find context for `handle`'s next entry, exactly as
+/// `_afindnext` does (refs/primeshim/src/filesystem.c:955-980), and without
+/// ever writing a host pointer into guest RAM:
+///
+/// ```text
+///   +0x00  u32   the emulator-side index (unk0: primeshim's DIR* slot)
+///   +0x04  u32   the 8.3 short name buffer (unk4: primeshim parks a
+///                0xdeadbeef sentinel here; we park the same pointer as
+///                `filename`, which is what the plan's tests read)
+///   +0x08  u32   filename_lfn : UTF-16 long name
+///   +0x0c  u32   filename     : generated 8.3 short name
+///   +0x10  u32   filename2_alt: the long name (the reference's mirror)
+///   +0x14  u32   size
+///   +0x18/+0x1c/+0x20  mtime/btime/atime: 0 — the reference reads the host
+///          clock here, and prime-core has none, so the findfirst memset's
+///          zeroes stand (deterministic, and honest about having no clock)
+///   +0x24  u8    attrib_mask (the caller's mask, as primeu2 echoes it)
+///   +0x25  u8    attrib: ATTR_DIR for directories, else 0 (all workspace
+///          files are writable, so the reference's ATTR_READONLY never fires)
+/// ```
+fn fill_find_match(cpu: &mut Cpu, ctx: u32, h: &mut FindHandle) {
+    let (long, entry) = &h.entries[h.next];
+    let sfn = generate_8_3_name(long);
+    // 8.3 short name: written once, pointed at from both slots that name it.
+    write_cstr(cpu, h.sfn_buf, &sfn, FIND_SFN_BYTES as usize);
+    // UTF-16 long name (filename_lfn), NUL-terminated.
+    let mut off = 0u32;
+    for unit in long.encode_utf16().take((FIND_LFN_BYTES as usize / 2).saturating_sub(1)) {
+        cpu.bus.write16(h.lfn_buf + off, unit as u32);
+        off += 2;
+    }
+    cpu.bus.write16(h.lfn_buf + off, 0);
+    // Long-name mirror (filename2_alt): the ASCII form, as in primeshim.
+    write_cstr(cpu, h.alt_buf, long, FIND_LFN_BYTES as usize);
+    cpu.bus.write32(ctx + 0x04, h.sfn_buf);
+    cpu.bus.write32(ctx + 0x08, h.lfn_buf);
+    cpu.bus.write32(ctx + 0x0c, h.sfn_buf);
+    cpu.bus.write32(ctx + 0x10, h.alt_buf);
+    cpu.bus.write32(ctx + 0x14, entry.size);
+    cpu.bus.write32(ctx + 0x18, 0); // mtime
+    cpu.bus.write32(ctx + 0x1c, 0); // btime
+    cpu.bus.write32(ctx + 0x20, 0); // atime
+    cpu.bus.write8(ctx + 0x24, h.attrib_mask & 0xff);
+    cpu.bus.write8(ctx + 0x25, if entry.is_dir { ATTR_DIR } else { 0 });
 }
 
 /// Run one service. Returns `(value_for_r0, implemented)`.
@@ -1603,34 +2190,99 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             if a0 == 0 {
                 return (0, true);
             }
-            // Deterministic virtual clock: firmware build date + one ms per
-            // 1000 instructions + everything spent in OSSleep.
-            let ms = st
-                .slept_ms
-                .saturating_add(cpu.instructions / 1000)
-                % 86_400_000;
-            let secs = ms / 1000;
-            let fields: [u32; 8] = [
-                2025,                                    // Year
-                1,                                       // Month
-                5,                                       // DayOfWeek (Friday)
-                31,                                      // Day
-                (12 + (secs / 3600) % 24) as u32,        // Hour (boot at noon)
-                ((secs / 60) % 60) as u32,               // Minute
-                (secs % 60) as u32,                      // Second
-                (ms % 1000) as u32,                      // Milliseconds
-            ];
+            // Deterministic virtual clock, driven by the feed's identity: the
+            // pinned start instant plus one millisecond per 1000 executed
+            // instructions plus everything spent in OSSleep. Never the host
+            // clock — the same feed gives the same answers on every host.
+            let epoch_ms = st.settings.rtc_epoch_secs as u64 * 1000
+                + st.slept_ms
+                + cpu.instructions / 1000;
+            let fields = system_time_fields(epoch_ms);
+            // `SystemTime` is eight consecutive u16 fields
+            // (refs/primeshim/src/system_shim.c:282): a 2-byte stride. Writing
+            // them at a 4-byte stride used to hand the firmware a garbage
+            // month (0x345f) and a 12,328-word walk of unmapped MMIO.
             for (i, v) in fields.iter().enumerate() {
-                cpu.bus.write16(a0 + 4 * i as u32, *v & 0xffff);
+                cpu.bus.write16(a0 + 2 * i as u32, *v as u32);
             }
             (a0, true)
         }
         s::GET_LANGUAGE_TYPE => (1, true), // English
 
+        // ---- machine identity: what GetMasterIDInfo answers ---------------
+        s::GET_MASTER_ID_INFO => {
+            // The 172-byte packed block both references define: zeroed, then
+            // the version string at +0x28, the serial as a string at +0x3a,
+            // and u16 1s at +0x6e/+0x70; the call returns 0
+            // (refs/primeshim/src/system_shim.c:792 — same offsets in
+            // refs/primeu2/PrimU/svc_devices.cpp:74, which returns the pointer
+            // instead; we follow PrimeShim, the shim that hosted the firmware).
+            // The references hardcode a fabricated serial; ours is the feed's,
+            // so a feed edit changes the identity a replay reproduces.
+            if a0 == 0 {
+                return (0, true);
+            }
+            for off in (0..MASTER_ID_SIZE).step_by(4) {
+                cpu.bus.write32(a0 + off, 0);
+            }
+            write_cstr(cpu, a0 + MASTER_ID_VERSION_AT, MASTER_ID_VERSION, 16);
+            write_cstr(cpu, a0 + MASTER_ID_SERIAL_AT, &st.settings.serial.to_string(), 16);
+            cpu.bus.write16(a0 + 0x6e, 1);
+            cpu.bus.write16(a0 + 0x70, 1);
+            (0, true)
+        }
+
         // ---- filesystem-adjacent path queries -----------------------------
         s::GET_CURRENT_PATH_A => {
-            let addr = st.cstr(cpu, 0x119, "A:\\");
+            // The settings' working directory — the same "A:\" the layer
+            // always answered, now feed-driven. The guest copy is cached per
+            // *content*, so a settings change mid-boot cannot serve the stale
+            // string.
+            let path = st.settings.current_path;
+            let tag =
+                0x119u32 ^ path.bytes().fold(0u32, |h, b| h.wrapping_mul(31) ^ b as u32);
+            let addr = st.cstr(cpu, tag, path);
             (addr, true)
+        }
+
+        // ---- drive state: the attached workspace ---------------------------
+        s::FS_GET_DISK_ROOM_STATE => {
+            // FSGetDiskRoomState(unk0, info): the free-space u32 lands at
+            // info+52 and the call returns 0 (refs/primeshim/src/system_shim.c:862;
+            // refs/primeu2/PrimU/svc_system.cpp:1987 writes 0xffff_ffff there).
+            // The references report host state — statvfs free bytes, or the
+            // "unknown" marker — neither reproducible, so the answer is the
+            // attached workspace's own measurement, and 0 when no tree is
+            // attached: a census boot attaches nothing and must not panic.
+            if a1 != 0 {
+                let drive = st
+                    .settings
+                    .current_path
+                    .as_bytes()
+                    .first()
+                    .copied()
+                    .unwrap_or(b'A');
+                let free =
+                    WORKSPACE.with(|cell| cell.borrow().as_ref().map_or(0, |vfs| vfs.free_space(drive)));
+                cpu.bus.write32(a1 + 52, free);
+            }
+            (0, true)
+        }
+        s::WMKDIR => {
+            // _wmkdir(wide path): create one directory level in the attached
+            // workspace, so the OS's own directory writes survive within the
+            // boot. The references map the VM name onto the host and mkdir
+            // there (refs/primeshim/src/filesystem.c:1007 → :825, which also
+            // creates parents; refs/primeu2/PrimU/svc_filesystem.cpp:144); we
+            // create in the in-RAM tree — DOS one level, as `Vfs::mkdir`
+            // defines — and answer PrimeShim's 0 on success, -1 on failure.
+            // No tree attached: failure, not a panic.
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            let created = WORKSPACE.with(|cell| {
+                let mut ws = cell.borrow_mut();
+                ws.as_mut().map_or(false, |vfs| vfs.mkdir(&path))
+            });
+            (if created { 0 } else { u32::MAX }, true)
         }
 
         // ---- boot-path services, found by measurement ----------------------
@@ -1739,21 +2391,292 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             }
             (handle, true)
         }
-        s::CLOSE_FILE => match st.open_files.iter().position(|(h, _, _)| *h == a0) {
-            Some(pos) => {
-                st.open_files.remove(pos);
-                (1, true)
+        s::CLOSE_FILE => {
+            // _CloseFile (refs/primeshim/src/filesystem.c:1548) fcloses and
+            // answers 0; this layer answers 1 for a handle it held (the
+            // divergence the state table records) and 0 for anyone else's.
+            match st.open_files.iter().position(|f| f.handle == a0) {
+                Some(pos) => {
+                    st.open_files.remove(pos);
+                    (1, true)
+                }
+                None => (0, true),
             }
-            None => (0, true),
-        },
+        }
         s::FILESIZE => (st.file_size(a0), true),
         s::READ_FILE => {
-            // Every entry in the built-in table is empty, so a read is an
-            // immediate EOF. This is where a real byte source would land.
+            // _ReadFile(stream, ptr, size) — refs/primeshim/src/filesystem.c:1586:
+            // copy from the current position, advance it, answer the bytes
+            // read (0 at EOF). Workspace-backed files carry real bytes;
+            // built-in table entries are empty, so they still answer EOF at
+            // once — the answer this arm always gave.
+            if a1 == 0 {
+                return (0, true); // the reference refuses a NULL buffer
+            }
+            let n = match st.open_files.iter_mut().find(|f| f.handle == a0) {
+                Some(f) => {
+                    let n = (a2 as usize).min(f.bytes.len().saturating_sub(f.pos));
+                    for i in 0..n {
+                        cpu.bus.write8(a1 + i as u32, f.bytes[f.pos + i] as u32);
+                    }
+                    f.pos += n;
+                    n
+                }
+                None => 0,
+            };
+            (n as u32, true)
+        }
+        s::CREATE_FILE => {
+            // SDKLIB_CreateFile(name) — refs/primeshim/src/system_shim.c:1016:
+            // open the named stream and hand back a handle. The reference
+            // opens a device; we open the attached workspace's file, which is
+            // primeu2's regular-file CreateFile path
+            // (refs/primeu2/PrimU/svc_devices.cpp:392). An absent file — or
+            // no workspace at all — answers 0, this layer's invalid-handle
+            // convention (primeu2 answers INVALID_HANDLE_VALUE there), and
+            // also what this number answered before it was implemented, so a
+            // no-workspace boot is unchanged.
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX);
+            if path.is_empty() {
+                st.last_error = OS_ERR_FILE_NOT_FOUND;
+                return (0, true);
+            }
+            let key = normalise_path(&path);
+            if let Some(open) = st.open_files.iter().find(|f| f.path == key) {
+                st.last_error = OS_ERR_OK;
+                return (open.handle, true);
+            }
+            let bytes = WORKSPACE
+                .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(&path)));
+            let Some(bytes) = bytes else {
+                st.last_error = OS_ERR_FILE_NOT_FOUND;
+                return (0, true);
+            };
+            let handle = st.next_open_handle;
+            st.next_open_handle += 1;
+            st.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
+            st.last_error = OS_ERR_OK;
+            (handle, true)
+        }
+
+        // ---- directory enumeration over the attached workspace -----------
+        s::FIND_FIRST => {
+            // _wfindfirst(const UTF16 *fnmatch, find_context_t *ctx,
+            //             int attrib_mask) — refs/primeshim/src/filesystem.c:1023:
+            // the pattern is UTF-16, the context is 0x28 bytes, and the answer
+            // is the _afindnext contract (0 on a match, -1 when there is
+            // none, refs/primeshim/src/filesystem.c:983).
+            if a1 == 0 {
+                return (u32::MAX, true);
+            }
+            // Read the pattern before touching the context: a caller may pass
+            // buffers that alias (the plan's own find test does), and inputs
+            // are consumed before outputs are initialised. The reference
+            // memsets first (filesystem.c:863), which is only safe because its
+            // pattern and context never alias.
+            let pattern = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            // The memset leaves a zeroed context on every failure path, so a
+            // failed find's next findnext is exhausted (index 0 = no handle).
+            for off in (0..FIND_CONTEXT_SIZE).step_by(4) {
+                cpu.bus.write32(a1 + off, 0);
+            }
+            // Split the last component off as the pattern
+            // (refs/primeshim/src/filesystem.c:869-881). A bare pattern is
+            // looked up in the current directory, which this layer always
+            // answers as A:\ (AGETCURDIR's pinned answer).
+            let (dir, pat) = match pattern.rfind(['\\', '/']) {
+                Some(i) => (pattern[..=i].to_string(), pattern[i + 1..].to_string()),
+                None => ("A:\\".to_string(), pattern),
+            };
+            // No workspace attached: the error contract, never the host
+            // (the census boots hit this arm with no workspace attached).
+            let entries = WORKSPACE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|vfs| vfs.list_named(&dir, &pat))
+                    .unwrap_or_default()
+            });
+            // A missing directory, a file where a directory was asked for, or
+            // a pattern that matches nothing: no handle is created, and the
+            // caller sees the reference's "no more files" (-1).
+            if entries.is_empty() {
+                return (u32::MAX, true);
+            }
+            if st.find_handles.len() >= FIND_HANDLE_CAP {
+                return (u32::MAX, true);
+            }
+            // One guest scratch block per handle, carved into the three name
+            // buffers; it is rewritten (never re-grown) on every match.
+            let block = match st.alloc(cpu, FIND_SFN_BYTES + 2 * FIND_LFN_BYTES) {
+                Some(addr) => addr,
+                None => return (u32::MAX, true),
+            };
+            st.find_handles.push(FindHandle {
+                entries,
+                next: 0,
+                dir,
+                sfn_buf: block,
+                lfn_buf: block + FIND_SFN_BYTES,
+                alt_buf: block + FIND_SFN_BYTES + FIND_LFN_BYTES,
+                attrib_mask: a2,
+            });
+            // The opaque field (unk0, where the reference keeps its DIR*)
+            // holds the emulator-side index: 1-based, because 0 is what a
+            // fresh context holds after the memset above.
+            let index = st.find_handles.len() as u32;
+            cpu.bus.write32(a1 + 0x00, index);
+            let handle = st.find_handles.last_mut().expect("just pushed");
+            fill_find_match(cpu, a1, handle);
+            handle.next = 1;
+            (0, true)
+        }
+        s::FIND_NEXT => {
+            // _wfindnext(find_context_t *ctx) — refs/primeshim/src/filesystem.c:1031:
+            // interchangeable with _afindnext, advancing by the emulator-side
+            // index and answering 0 on a match, -1 when exhausted
+            // (refs/primeshim/src/filesystem.c:983).
+            if a0 == 0 {
+                return (u32::MAX, true);
+            }
+            let index = cpu.bus.read32(a0 + 0x00);
+            let handle = match index.checked_sub(1).and_then(|i| st.find_handles.get_mut(i as usize)) {
+                Some(handle) => handle,
+                None => return (u32::MAX, true),
+            };
+            if handle.next >= handle.entries.len() {
+                return (u32::MAX, true);
+            }
+            fill_find_match(cpu, a0, handle);
+            handle.next += 1;
             (0, true)
         }
 
         _ => (0, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service state table (the census's provenance)
+// ---------------------------------------------------------------------------
+
+/// Provenance of service `number`: one arm per number `invoke` implements,
+/// each citing the reference that defines the behaviour — or, for
+/// [`ServiceState::Invented`], the reference that defines the slot our answer
+/// fills. Every other number (including ones the firmware reaches, like
+/// `__wfindnext` `0x10271` today) falls to `Unimplemented`, which is exactly
+/// the wall list the parity gate counts. `refs/primeshim` and `refs/primeu2`
+/// are read-only evidence; a difference between our behaviour and theirs is
+/// recorded here, never patched away in the clone.
+pub fn state(number: u32) -> ServiceState {
+    use ServiceState::*;
+    match number {
+        // ---- threads: thread_t descriptors (refs/primeu2/PrimU/svc_thread.cpp)
+        s::OS_CREATE_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:75 (thread_t descriptor, magic 0x100)" },
+        s::OS_TERMINATE_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:133 (exit code at +0x0c)" },
+        s::OS_SET_THREAD_PRIORITY => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:185 (slot at +0x22, true/false)" },
+        s::OS_GET_THREAD_PRIORITY => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:171" },
+        s::OS_SUSPEND_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:205 (flags at +0x20, true/false)" },
+        s::OS_RESUME_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:225" },
+        s::OS_WAKEUP_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:245 (nothing blocks in a serial core, so the wake-up always succeeds)" },
+        s::OS_EXIT_THREAD => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:155 (no scheduler to unwind; the exit path continues on the current stack)" },
+        s::OS_SLEEP => Invented { reference: "refs/primeshim/src/system_shim.c:272 (serial HLE: idle time advances the virtual clock, never the host's nanosleep)" },
+
+        // ---- semaphores
+        s::OS_CREATE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:305 (descriptor, magic 0x200, counter at +0x08)" },
+        s::OS_WAIT_SEMAPHORE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:328 (wait_result_t ported; a serial core cannot block, so a zero counter answers WAIT_TIMEOUT at once)" },
+        s::OS_RELEASE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:343" },
+        s::OS_CLOSE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:358" },
+
+        // ---- events
+        s::OS_CREATE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:382 (descriptor, magic 0x201, flag +0x04, latch +0x08)" },
+        s::OS_WAIT_EVENT => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:407 (auto-reset and wait_result_t ported; an unset event answers WAIT_TIMEOUT at once)" },
+        s::OS_SET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:433" },
+        s::OS_RESET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:452" },
+        s::OS_CLOSE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:471" },
+
+        // ---- critical sections
+        s::OS_INIT_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:493 (magic 0x202, count at +0x08)" },
+        s::OS_ENTER_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:519 (count at +0x08; a serial core has no host lock to take)" },
+        s::OS_LEAVE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:539" },
+        s::OS_DELETE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:559 (no host object to free; the arena has no free list)" },
+
+        // ---- error state
+        s::OS_SET_LAST_ERROR => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:279" },
+        s::OS_GET_LAST_ERROR => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:289" },
+
+        // ---- message queues: emulator-side rings of single words
+        s::OS_CREATE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:622 (the reference keeps a host queue; no host pointer may enter guest RAM)" },
+        s::OS_POST_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:648" },
+        s::OS_SEND_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:669" },
+        s::OS_PEEK_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:689" },
+        s::OS_GET_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:709" },
+        s::OS_CLOSE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:729" },
+
+        // ---- interrupts
+        s::INTERRUPT_INITIALIZE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:36 (weak return 0; we also remember the handler so vector chaining sees it)" },
+        s::INTERRUPT_ENABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:37 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_DISABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:38 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_DONE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:39 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_SET_MODE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:40 (weak return 0; we answer 1 = success)" },
+        s::DISABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:41 (weak return 0)" },
+        s::ENABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:42 (weak return 0)" },
+
+        // ---- vectors
+        s::GETVECT => Invented { reference: "refs/primeshim/src/syscall_stubs.c:43 (weak return 0; we hand back a callable return-0 stub so a branch-through stays safe)" },
+        s::SETVECT => Ported { reference: "refs/primeshim/src/syscall_stubs.c:44 (weak return 0; we also remember the handler)" },
+
+        // ---- LCD
+        s::GET_LCD_CONTRAST => Invented { reference: "refs/primeshim/src/syscall_stubs.c:45 (weak return 0; we answer the remembered contrast)" },
+        s::SET_LCD_CONTRAST => Ported { reference: "refs/primeshim/src/syscall_stubs.c:46 (weak return 0; we also remember it)" },
+        s::LCD_ON => Ported { reference: "refs/primeshim/src/syscall_stubs.c:47 (weak return 0; we also remember the state)" },
+        s::LCD_OFF => Ported { reference: "refs/primeshim/src/syscall_stubs.c:48 (weak return 0; we also remember the state)" },
+        s::CHECK_LCD_ON => Invented { reference: "refs/primeshim/src/syscall_stubs.c:49 (weak return 0; we answer the remembered on/off state)" },
+
+        // ---- timers
+        s::SET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:52 (weak return 0; we also remember the handler)" },
+        s::GET_TIMER1_HANDLER => Invented { reference: "refs/primeshim/src/syscall_stubs.c:54 (weak return 0; we round-trip SetTimer1IntHandler)" },
+
+        // ---- heap: guest-RAM bump arena (no host pointer may enter guest RAM)
+        s::LMALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:162 (malloc; here a guest-RAM bump arena)" },
+        s::LCALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:160 (calloc; the arena hands out zeroed blocks)" },
+        s::LREALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:163 (realloc; grow copies into a fresh block, shrink keeps the address)" },
+        s::LFREE => Ported { reference: "refs/primeshim/src/system_shim.c:161 (free; returns the pointer, as primeu2 does)" },
+        s::ALLOC_BLOCK => Invented { reference: "refs/primeshim/src/syscall_stubs.c:331 (weak return 0; treated as lmalloc so the caller gets a block)" },
+
+        // ---- time & identity: the clock is virtual, the identity is the feed's
+        s::GET_SYS_TIME => Invented { reference: "refs/primeshim/src/system_shim.c:291 (the 16-byte struct at the reference's 2-byte stride, refs/primeshim/src/system_shim.c:282; the clock is virtual — the feed's rtc_epoch_secs + 1 ms per 1000 instructions — and never the host clock)" },
+        s::GET_LANGUAGE_TYPE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:175 (weak return 0; we answer 1 = English)" },
+        s::GET_MASTER_ID_INFO => Invented { reference: "refs/primeshim/src/system_shim.c:792 (the 172-byte shape — version +0x28, serial string +0x3a, u16 1s at +0x6e/+0x70, return 0; the same offsets in refs/primeu2/PrimU/svc_devices.cpp:74 — but both references hardcode a fabricated serial, so ours is the feed's, written as its decimal string)" },
+
+        // ---- path queries
+        s::GET_CURRENT_PATH_A => Invented { reference: "refs/primeshim/src/system_shim.c:31 (the reference answers \\\\.\\ARMFIR.ROM; we answer the settings' current_path — A:\\ by default — so the DOS paths resolve)" },
+
+        // ---- drive state: the attached workspace's measurement
+        s::FS_GET_DISK_ROOM_STATE => Invented { reference: "refs/primeshim/src/system_shim.c:862 (the u32 lands at info+52 and the call returns 0; the reference reports the host's statvfs free bytes and primeu2 answers 0xffff_ffff — refs/primeu2/PrimU/svc_system.cpp:1987 — neither is reproducible, so the answer is the attached tree's measured free space, 0 with no tree)" },
+        s::WMKDIR => Invented { reference: "refs/primeshim/src/filesystem.c:1007 (the reference mkdirs the mapped host path, parents included; we create one level in the attached workspace VFS, answering 0/-1 as the reference does)" },
+
+        // ---- boot-path services, found by measurement
+        s::WRITE_COM_DEBUG_MSG => Ported { reference: "refs/primeshim/src/system_shim.c:63 (log the format string, return 0)" },
+        s::LOAD_LIBRARY_A => Ported { reference: "refs/primeshim/src/system_shim.c:54 (magic handle 0x5d11bd11 for sdklib.dll, 0 otherwise)" },
+        s::GET_MODULE_FILE_NAME_A => Ported { reference: "refs/primeshim/src/system_shim.c:58 (A:\\WINDOW\\SYSTEM\\SDKLIB.DLL for the magic handle)" },
+        s::FIND_RESOURCE_W => Ported { reference: "refs/primeshim/src/syscall_stubs.c:665 (weak return 0)" },
+        s::FREE_LIBRARY => Invented { reference: "refs/primeshim/src/syscall_stubs.c:669 (weak return 0; we answer success for the magic SDKLIB handle)" },
+        s::GET_APPLICATION_HEAD_INFO_A => Invented { reference: "refs/primeshim/src/syscall_stubs.c:721 (return 0 matches the weak stub; zeroing the 0x84-byte loader_applet_info_t, refs/primeshim/src/filesystem.c, is ours — the reference leaves the buffer untouched)" },
+        s::PROGRAM_IS_RUNNING_A => Invented { reference: "refs/primeshim/src/system_shim.c:34 (152-byte descriptor, +0x58 running, +0x70 data file; the reference gates on \\\\.\\ARMFIR.ROM, we answer for any non-empty path)" },
+
+        // ---- DOS path helpers and the built-in file table
+        s::AFN_SPLIT => Ported { reference: "refs/primeshim/src/filesystem.c:1219 (FNSPLIT_* mask of the parts found)" },
+        s::AFN_MERGE => Ported { reference: "refs/primeshim/src/filesystem.c:1291" },
+        s::AGETCURDIR => Invented { reference: "refs/primeshim/src/syscall_stubs.c:233 (weak return 0; we write A:\\ and return its length)" },
+        s::FIND_FIRST => Ported { reference: "refs/primeshim/src/filesystem.c:1023 (_wfindfirst: UTF-16 pattern, attrib_mask) and :400-471 (find_context_t; the opaque field +0x00 holds an emulator-side index, never the reference's host DIR*)" },
+        s::FIND_NEXT => Ported { reference: "refs/primeshim/src/filesystem.c:1031 (_wfindnext delegates to _afindnext) and :983 (return 0 on a match, -1 when the directory is exhausted); the context is filled as :955-980 describes — the 8.3 short name generated by :744, the long name in filename_lfn, ATTR_DIR at +0x25" },
+        s::OPEN_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1450 (_OpenFile opens the real file and sizes it; the attached workspace VFS is the byte source, and the byte-less built-in table serves only when no workspace is attached)" },
+        s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
+        s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
+        s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1173 (_filesize answers the open file's size; workspace-backed entries carry the file's real length, built-in entries 0)" },
+        s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; we open the workspace VFS's file as primeu2's regular-file CreateFile does, refs/primeu2/PrimU/svc_devices.cpp:392 — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention)" },
+
+        _ => Unimplemented { reason: "no implementation yet" },
     }
 }
 

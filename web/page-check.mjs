@@ -240,14 +240,14 @@ const regBranch = text('wallText').match(/^(?:bx|blx) (r\d+|sp|lr|pc)$/);
 check('pc source names the register for a register-sourced wall',
   !regBranch || text('wallSource') === 'register ' + regBranch[1],
   text('wallText') + ' -> ' + text('wallSource'));
-// Frozen core: `ldr r2,[sp,#40]` loads 0, `blx r2` jumps to it.
+// Re-baselined core (web/README.md "Freeze pin"): the ELF no longer walls at
+// `blx r2` with r2 = 0 — it runs into the __wfindnext scan and the frame
+// burst ends on the instruction budget. The old frozen-wall assertion became
+// its inverse: if this fires, an artifact older than the re-baseline is back.
 const frozenTarget = text('firmwareName').includes('armfir.elf');
-check('frozen wall renders blx r2 with r2 = 0',
-  !frozenTarget ||
-    (text('wallText') === 'blx r2' &&
-      text('wallSource') === 'register r2' &&
-      /r2\s*=0x00000000/.test(text('registers'))),
-  text('wallText') + ' | ' + text('wallSource') + ' | ' + (text('registers').match(/r2\s*=0x[0-9a-f]{8}/) || ['r2 missing'])[0]);
+check('re-baselined core no longer walls at blx r2',
+  !frozenTarget || (text('wallFault') === 'none' && text('wallText') !== 'blx r2'),
+  text('wallFault') + ' | ' + text('wallText'));
 check('register dump lists r0..r15 with aliases',
   ['r0 ', 'r7 ', 'r13/sp', 'r14/lr', 'r15/pc'].every((token) => text('registers').includes(token)) &&
     (text('registers').match(/0x[0-9a-f]{8}/g) || []).length === 16,
@@ -293,10 +293,28 @@ if (query.includes('fb=')) {
 } else {
   check('status placeholder names the panel as non-output',
     lcd.texts.some((line) => line.includes('not calculator output')), lcd.texts[0] || '');
+  // Review ruling: "not redrawn when nothing changed" is only half of the
+  // drawStatusPanel guard, and half a guard is structurally vacuous — a panel
+  // that never draws at all would pass it. Prove both edges, on a machine that
+  // is demonstrably live first: unchanged lines mean no upload, changed lines
+  // (one step, or a re-boot when the machine already faulted) mean an upload.
+  const instrText = () => Number(text('instr').replace(/,/g, ''));
+  if (!stopped) {
+    const beforePause = instrText();
+    for (let i = 0; i < 20 && instrText() === beforePause; i += 1) frame();
+    check('machine is live before the pause', instrText() > beforePause,
+      `${beforePause.toLocaleString()} -> ${instrText().toLocaleString()}`);
+    getElementById('run').dispatch('click');
+  }
   const uploadsBefore = lcd.uploads;
   for (let i = 0; i < 10; i += 1) frame();
   check('status panel is not redrawn when nothing changed', lcd.uploads === uploadsBefore,
     `${lcd.uploads - uploadsBefore} extra upload(s)`);
+  if (stopped) getElementById('reset').dispatch('click');
+  else getElementById('step').dispatch('click');
+  frame();
+  check('status panel redraws when the content changes', lcd.uploads > uploadsBefore,
+    `${lcd.uploads - uploadsBefore} upload(s) after the change`);
 }
 
 // Pause/resume and scan buttons must not throw.

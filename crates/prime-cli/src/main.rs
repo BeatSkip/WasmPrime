@@ -36,6 +36,8 @@
 //! | `--trace N` | print the first N instructions with registers |
 //! | `--trace-all` | dump every instruction to `analysis-trace.txt` |
 //! | `--dump ADDR:LEN` | hex dump of emulated memory (both hex) |
+//! | `--feed PATH` | replay a recorded feed (refused if it names another workspace) |
+//! | `--feed-write PATH` | write the feed this run used |
 //!
 //! # Case study: "why is pc 0?"
 //!
@@ -67,11 +69,14 @@
 //! * stack depth/health (a frame that ran off the stack shows up as `pc` being
 //!   popped from an unwritten slot).
 
+use prime_core::feed::{image_fingerprint, Feed, FEED_VERSION};
 use prime_core::soc::{FaultSnapshot, StopReason};
+use prime_core::vfs::Vfs;
 use prime_core::{Fault, Soc};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::path::Path;
 
 // ---------------------------------------------------------------------------
 // Minimal decoder: enough to say what an instruction *is* in the fault report.
@@ -142,6 +147,9 @@ fn decode_thumb16(pc: u32, i: u32, r: &[u32; 16]) -> Decoded {
             d.hint = format!("{kind} r{rd},r{rn},#{imm5}");
         }
         1 => {
+            // Format 2 (`001 op Rd imm8`) encodes its register in bits 10:8;
+            // the `rd` binding above reads the immediate's low three bits.
+            let rd = ((i >> 8) & 7) as usize;
             let op = (i >> 11) & 3;
             let imm = i & 0xff;
             let name = ["movs", "cmp", "adds", "subs"][op as usize];
@@ -656,7 +664,10 @@ fn decode_arm(pc: u32, ins: u32, r: &[u32; 16]) -> Decoded {
             format!("r{rm},{kind} r{}", (operand2 >> 8) & 0xf)
         };
         d.hint = if no_rn {
-            format!("{name}{sfx}{s_suffix} r{rd},{operand}")
+            // TST/TEQ/CMP/CMN (opc 8..=11) name their one register in Rn;
+            // MOV/MVN (13/15) use Rd.  The Rd field of a test op is SBZ.
+            let reg = if matches!(opc, 8..=11) { rn } else { rd };
+            format!("{name}{sfx}{s_suffix} r{reg},{operand}")
         } else {
             format!("{name}{sfx}{s_suffix} r{rd},r{rn},{operand}")
         };
@@ -1638,7 +1649,10 @@ fn main() {
     let mut zero_low = false;
     let mut init_frame = true;
     let mut audit = true;
+    let mut hle_report = false;
     let mut dump: Option<(u32, u32)> = None;
+    let mut feed_path: Option<String> = None;
+    let mut feed_write: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1667,6 +1681,7 @@ fn main() {
             "--zero-low" => zero_low = true,
             "--no-init-frame" => init_frame = false,
             "--no-audit" => audit = false,
+            "--hle-report" => hle_report = true,
             "--gates" => gates = true,
             "--tail" => {
                 tail = Some(args.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32));
@@ -1691,11 +1706,19 @@ fn main() {
                     u32::from_str_radix(l.trim_start_matches("0x"), 16).expect("bad hex len"),
                 ));
             }
+            "--feed" => {
+                feed_path = Some(args.next().expect("--feed needs a path"));
+            }
+            "--feed-write" => {
+                feed_write = Some(args.next().expect("--feed-write needs a path"));
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
                      \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
-                     \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]"
+                     \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]\n\
+                     \x20                [--hle-report]\n\
+                     \x20                [--feed PATH] [--feed-write PATH]"
                 );
                 return;
             }
@@ -1705,6 +1728,44 @@ fn main() {
 
     let path = path.expect("usage: prime-run <image> [--steps N]");
     let image = fs::read(&path).expect("cannot read image");
+
+    // ---- replay feed ------------------------------------------------------
+    // Recorded input, not a switch on the emulator: `--feed` replays a recorded
+    // machine identity and `--feed-write` records the one this run used. Both
+    // are no-ops without the flag, so an unflagged run prints exactly what it
+    // always did and loads nothing.
+    let mut feed = Feed::default_for_boot();
+    feed.image_fnv = image_fingerprint(&image);
+    feed.steps = max_steps;
+    if let Some(p) = &feed_path {
+        let text = match fs::read_to_string(p) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("cannot read feed {p}: {err}");
+                std::process::exit(2);
+            }
+        };
+        // The workspace half of the check is the *loaded* tree, hashed by the
+        // one FNV both sides share, so a feed recorded against other disk
+        // contents is refused before boot instead of replayed against the wrong
+        // disk (review focus 5). Walking the host tree is this harness's job;
+        // prime-core never does it while the machine runs.
+        let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace");
+        let workspace_fnv = match Vfs::from_dir(&workspace_dir) {
+            Ok(vfs) => vfs.fingerprint(),
+            Err(err) => {
+                eprintln!("cannot load workspace {}: {err}", workspace_dir.display());
+                std::process::exit(2);
+            }
+        };
+        match Feed::decode_checked(&text, workspace_fnv) {
+            Ok(recorded) => feed = recorded,
+            Err(err) => {
+                eprintln!("feed refused: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     let mut soc = match Soc::boot(&image) {
         Ok(soc) => soc,
@@ -1750,6 +1811,26 @@ fn main() {
         gates
     );
     println!();
+
+    // The feed is the run's *input*, so it is pushed into the service layer
+    // before the first instruction, and reported only when a flag asked for it:
+    // an unflagged run prints exactly what it printed before.
+    feed.apply_to_svc();
+    if let Some(p) = &feed_path {
+        println!(
+            "feed       : {p} (version {FEED_VERSION}, {} key events, workspace 0x{:016x})",
+            feed.keys.len(),
+            feed.workspace_fnv
+        );
+    }
+    if let Some(p) = &feed_write {
+        let text = feed.encode();
+        if let Err(err) = fs::write(p, &text) {
+            eprintln!("cannot write feed {p}: {err}");
+            std::process::exit(2);
+        }
+        println!("feed-write : {p} ({} bytes)", text.len());
+    }
 
     if let Some((addr, len)) = dump {
         dump_memory(&mut soc, addr, len);
@@ -2215,6 +2296,14 @@ fn main() {
             println!("  p15,{op1},r*,c{crn},c{crm},{op2} <- 0x{value:08x}   pc 0x{pc:08x}");
         }
     }
+
+    // ---- hle service census ------------------------------------------------
+    // Off by default: the run report above stays byte-identical without the
+    // flag, and this table is what the plan's parity gate argues from.
+    if hle_report {
+        println!("\n=== HLE SERVICE CENSUS ===========================================");
+        print!("{}", prime_core::svc::census_report());
+    }
 }
 
 fn dump_memory(soc: &mut Soc, addr: u32, len: u32) {
@@ -2244,5 +2333,30 @@ fn dump_memory(soc: &mut Soc, addr: u32, len: u32) {
         let hexs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
         println!("  0x{a:08x}  {:<48} |{ascii}|  [{region}]", hexs.join(" "));
         a = a.wrapping_add(n as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm_test_ops_print_rn_not_rd() {
+        let r = [0u32; 16];
+        // 0xe3510000: cmp r1, #0 — Rn = r1 (bits 19-16); Rd = 0 is SBZ.
+        // The unfixed formatter printed "cmp r0,#0x0" for this word.
+        assert_eq!(decode_arm(0, 0xe351_0000, &r).hint, "cmp r1,#0x0");
+        // Contrast: cmp r0, #0 really encodes Rn = r0 — same string the bug
+        // printed for the word above, so this assertion alone cannot catch it.
+        assert_eq!(decode_arm(0, 0xe350_0000, &r).hint, "cmp r0,#0x0");
+    }
+
+    #[test]
+    fn thumb_format2_reads_register_from_bits_10_8() {
+        let r = [0u32; 16];
+        // 0x2b10: cmp r3, #0x10 — format 2 (001 op Rd imm8) encodes Rd in
+        // bits 10:8. 0x2b10 & 7 == 0, so the unfixed formatter (which used
+        // the immediate's low three bits) printed "cmp r0,#0x10".
+        assert_eq!(decode_thumb16(0, 0x2b10, &r).hint, "cmp r3,#0x10");
     }
 }

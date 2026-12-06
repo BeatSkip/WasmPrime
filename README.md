@@ -10,6 +10,7 @@ crates/prime-cli    prime-run: headless runs, wall reports, evidence
 crates/prime-wasm   the WebAssembly ABI the page uses
 web/                the page: skin, LCD canvas, CPU/Wall/MMIO panels, headless checks
 firmware/           the firmware images and their hashes (see firmware/README.md)
+workspace/          Disk A:/C: tree the guest enumerates (see workspace/README.md)
 refs/               reference implementations, cloned and pinned (see refs/README.md)
 analysis/           shipped-artifact evidence for the APK and the Virtual Calculator
 docs/               evidence dumps, design specs and implementation plans
@@ -18,16 +19,23 @@ tools/              build helpers
 
 ## What runs today
 
-`firmware/armfir-2025-15270.elf` boots, executes 4,000,000 instructions with **zero
-undecoded words** and zero wrong-state instructions, and currently ends in a
-directory-enumeration loop — `__wfindnext` accounts for 82% of its service calls.
-Decode is not the bottleneck any more; the missing piece is the service layer and
-the peripherals the firmware expects next. `docs/` holds the design and the plan.
+`firmware/armfir-2025-15270.elf` boots, executes 10,000,000 instructions with
+**zero undecoded words**, zero wrong-state instructions and no fault — and the
+directory scan that used to own 82% of its service calls is gone: `__wfindnext`
+is no longer called at all. The boot now walks into the OS's own idle path and
+stops only because the step budget runs out: an event-wait retry
+(`OSWaitForEvent` answers its timeout at once) polling the timer block at
+`0x51000000`, waiting on a clock that never ticks. Measured strict (no
+`--lenient`), bare boot, on 2026-12-06 with the command below: 33,817 service
+calls across 41 distinct services, busiest `OSEnterCriticalSection` at 32%,
+gate line 41 reached / 10 unimplemented / 19 ported / 12 invented / 0 derived.
+The full record is `docs/evidence/2026-12-06-boot-after-p1.md`; the missing
+piece is time & delivery (P2), and `docs/` holds the design and the plan.
 
 ```sh
 cargo build --offline --release          # crates + CLI
 cargo test  --offline --release          # includes the firmware regression
-./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 4000000 --lenient
+./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 10000000 --hle-report
 ```
 
 ## The page

@@ -194,12 +194,13 @@ export function decodeThumb16(hw, pc) {
     const target = (pc + 4 + offset) >>> 0;
     return `b ${hexWord(target)}`;
   }
-  // movs/adds/subs immediate
-  if (top === 0x2) return `movs r${(hw >>> 8) & 7},#${hw & 0xff}`;
-  if (top === 0x3) {
-    const rd = (hw >>> 8) & 7;
-    const imm = hw & 0xff;
-    return (hw & 0x0800) ? `subs r${rd},#${imm}` : `adds r${rd},#${imm}`;
+  // movs/cmp/adds/subs #imm8 (format 2): bits 15:13 = 001, bits 12:11 pick the
+  // operation, bits 10:8 the register, bits 7:0 the immediate. Deriving the
+  // mnemonic from the op field is what keeps `cmp #imm8` from printing as
+  // `movs` — the old `top === 0x2` branch named only the movs half.
+  if ((hw & 0xe000) === 0x2000) {
+    const op = (hw >>> 11) & 3;
+    return `${['movs', 'cmp', 'adds', 'subs'][op]} r${(hw >>> 8) & 7},#${hw & 0xff}`;
   }
   // ALU register ops
   if (top === 0x4) {

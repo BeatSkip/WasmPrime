@@ -128,6 +128,20 @@ async function main() {
   const regs = machine.registers();
   say(`sp/lr/cpsr   : ${hex32(regs[13])} / ${hex32(regs[14])} / ${hex32(machine.cpsr())}`);
   say(`mmio r/w     : ${run.mmioReads} / ${run.mmioWrites}`);
+  const hleRows = machine.ex.prime_hle_rows();
+  const hleStates = Array.from({ length: hleRows }, (_, i) => machine.ex.prime_hle_state(i));
+  // The update image faults in its loader before any BESTA service call, so its
+  // census is honestly empty — the export must work and report zero rows there.
+  // The ELF, the container that actually executes, must have reached rows with
+  // Ported/Invented states.
+  if (fwKey === 'img') {
+    check('hle census export works and is honestly empty on the loader-only image',
+      hleRows === 0,
+      `${hleRows} reached rows (the image faults in its loader, before any service call)`);
+  } else {
+    check('hle census is exposed and non-empty', hleRows > 0 && hleStates.some((s) => s === 1 || s === 2),
+      `${hleRows} reached rows, states ${[...new Set(hleStates)].sort().join(',')}`);
+  }
   say(`throughput   : ${mips.toFixed(2)} MIPS wasm (node, single ${run.instructions.toLocaleString()}-instruction run — warm-up dominated)`);
   const skipped = machine.skipped();
   say(`skipped words: ${skipped.length}`);
