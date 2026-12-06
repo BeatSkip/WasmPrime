@@ -24,6 +24,13 @@
 //! `prime_ram_ptr`, `prime_ram_len`, `prime_ram_base`, `prime_image_kind`,
 //! `prime_image_base`, `prime_entry_pc`.
 //!
+//! Service census (`prime_hle_rows/number/state/count`): every SDKLIB number
+//! the firmware called, its call count and its provenance state (0 Derived,
+//! 1 Ported, 2 Invented, 3 Unimplemented, 4 Unreached). Rebuilt after each
+//! `prime_run` from `prime_core::svc::census()` — the parity gate the plan
+//! counts, exposed to the page the same way `prime_mmio_*` exposes the
+//! peripheral map.
+//!
 //! Lenient mode (`prime_set_lenient`): mirrors the CLI `--lenient` switch. The
 //! core skips a Thumb-2 word it cannot decode yet, records it, and keeps
 //! going; `prime_skipped_count/pc/op` expose that log so the page can report
@@ -91,6 +98,9 @@ struct State {
     scan_changed_blocks: u32,
     scan_changed_bytes: u64,
     candidates: Vec<Candidate>,
+    /// Service census rows served by the `prime_hle_*` exports, rebuilt after
+    /// each `prime_run` (the `prime_mmio_*` pattern: build once, index by row).
+    hle: Vec<prime_core::svc::CensusRow>,
 }
 
 impl State {
@@ -111,6 +121,7 @@ impl State {
             scan_changed_blocks: 0,
             scan_changed_bytes: 0,
             candidates: Vec::new(),
+            hle: Vec::new(),
         }
     }
 }
@@ -222,6 +233,7 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
             st.candidates.clear();
             st.scan_changed_blocks = 0;
             st.scan_changed_bytes = 0;
+            st.hle.clear();
             st.keys = [0u8; 8];
             unsafe {
                 SOC = Some(soc);
@@ -270,13 +282,19 @@ pub extern "C" fn prime_ram_base() -> u32 {
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn prime_run(max_steps: u32) -> i32 {
-    match unsafe { SOC.as_mut() } {
+    let result = match unsafe { SOC.as_mut() } {
         Some(soc) => match soc.run(max_steps as u64).stop {
             StopReason::Budget => 0,
             StopReason::Fault(_) => 1,
         },
         None => 2,
+    };
+    // Rebuild the census the prime_hle_* exports serve: the machine just ran,
+    // so its service layer knows what the firmware reached.
+    if result != 2 {
+        state().hle = prime_core::svc::census();
     }
+    result
 }
 
 /// Mirror of the CLI `--lenient` flag: skip an undecoded Thumb-2 word instead
@@ -493,6 +511,52 @@ pub extern "C" fn prime_first_mmio_addr() -> u32 {
         Some(soc) => soc.cpu.bus.first_touch.first().map(|t| t.addr).unwrap_or(0),
         None => 0,
     }
+}
+
+// ---------------------------------------------------------------- service census
+
+/// Census state code: 0 Derived, 1 Ported, 2 Invented, 3 Unimplemented,
+/// 4 Unreached (the plan's `ServiceState`, ABI-stable).
+fn hle_state_code(state: &prime_core::svc::ServiceState) -> u32 {
+    use prime_core::svc::ServiceState;
+    match state {
+        ServiceState::Derived { .. } => 0,
+        ServiceState::Ported { .. } => 1,
+        ServiceState::Invented { .. } => 2,
+        ServiceState::Unimplemented { .. } => 3,
+        ServiceState::Unreached => 4,
+    }
+}
+
+/// Rows in the service census (rebuilt after each `prime_run`, cleared by
+/// `prime_load`): one per SDKLIB number the firmware has called.
+#[no_mangle]
+pub extern "C" fn prime_hle_rows() -> u32 {
+    state().hle.len() as u32
+}
+
+/// SDKLIB number of census row `i`, in first-hit order (0 when out of range).
+#[no_mangle]
+pub extern "C" fn prime_hle_number(i: u32) -> u32 {
+    state().hle.get(i as usize).map(|r| r.number).unwrap_or(0)
+}
+
+/// State of census row `i`: 0 Derived, 1 Ported, 2 Invented, 3 Unimplemented,
+/// 4 Unreached. An out-of-range row reads as Unreached (it does not exist).
+#[no_mangle]
+pub extern "C" fn prime_hle_state(i: u32) -> u32 {
+    state()
+        .hle
+        .get(i as usize)
+        .map(|r| hle_state_code(&r.state))
+        .unwrap_or(4)
+}
+
+/// Times the firmware called the service of census row `i` (0 when out of
+/// range).
+#[no_mangle]
+pub extern "C" fn prime_hle_count(i: u32) -> u32 {
+    state().hle.get(i as usize).map(|r| r.count).unwrap_or(0)
 }
 
 /// Pointer to the emulated RAM, so the host can inspect memory directly.

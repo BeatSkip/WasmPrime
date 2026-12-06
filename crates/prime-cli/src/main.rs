@@ -1638,6 +1638,7 @@ fn main() {
     let mut zero_low = false;
     let mut init_frame = true;
     let mut audit = true;
+    let mut hle_report = false;
     let mut dump: Option<(u32, u32)> = None;
 
     while let Some(arg) = args.next() {
@@ -1667,6 +1668,7 @@ fn main() {
             "--zero-low" => zero_low = true,
             "--no-init-frame" => init_frame = false,
             "--no-audit" => audit = false,
+            "--hle-report" => hle_report = true,
             "--gates" => gates = true,
             "--tail" => {
                 tail = Some(args.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32));
@@ -1695,7 +1697,8 @@ fn main() {
                 println!(
                     "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
                      \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
-                     \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]"
+                     \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]\n\
+                     \x20                [--hle-report]"
                 );
                 return;
             }
@@ -2214,6 +2217,14 @@ fn main() {
         for (op1, crn, crm, op2, value, pc) in report.cp15.iter().take(16) {
             println!("  p15,{op1},r*,c{crn},c{crm},{op2} <- 0x{value:08x}   pc 0x{pc:08x}");
         }
+    }
+
+    // ---- hle service census ------------------------------------------------
+    // Off by default: the run report above stays byte-identical without the
+    // flag, and this table is what the plan's parity gate argues from.
+    if hle_report {
+        println!("\n=== HLE SERVICE CENSUS ===========================================");
+        print!("{}", prime_core::svc::census_report());
     }
 }
 

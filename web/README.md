@@ -242,15 +242,24 @@ release build:
 
 ### Freeze pin
 
-`web/prime_wasm.wasm` is the build of the declared-frozen `cpu.rs`
-(`67582eb2…`), wasm sha256 `077e615e…`, and it reproduces the CLI command
-exactly: 35,654 instructions, empty skip list, wall `blx r2` with `r2=0`.
+`web/prime_wasm.wasm` is the build of the current tree (service census exports
+included), wasm sha256
+`33381e0e48a7a0ca6c98c322bae90f708cbc829a70295df16dec85c8653c88e2` (171,881 B).
+This is the deliberate re-baseline the design's §6 allows: the previous pin —
+sha256 `077e615e…`, the declared-frozen `cpu.rs` `67582eb2…` that stopped after
+35,654 instructions at the `blx r2` wall with `r2=0` — is superseded, because
+the tree it froze from no longer exists.
 
-The working tree has since moved past that pin (`cpu.rs` is now `c76f108b…`);
-that build runs to the 4,000,000-step budget with no fault (12,330 MMIO reads /
-3 writes). The demo stays on the declared freeze until the new hashes are
-announced — rebuild and re-run `node verify.mjs`, `node page-check.mjs` to
-re-baseline, then update this section.
+The new artifact reproduces the native CLI on the ELF target, strict (no
+`--lenient`): the 4,000,000-step budget is reached with no fault, 12,330 MMIO
+reads / 3 writes, an empty skip list, and the service census exposed over
+`prime_hle_*` (38 reached numbers at 2M steps; the parity gate line is printed
+by `prime-run --hle-report`). `node verify.mjs` is 31/31 and
+`node page-check.mjs` passes against this artifact.
+
+The measured table above still describes the pre-re-baseline freeze (35,654
+instructions, wall `blx r2`, 0/0 MMIO); the filesystem workstream re-measures
+and rewrites it once the boot scan terminates.
 
 Two caveats about those numbers. First, `prime-core` is being extended in
 parallel, so the instruction count moves between builds; what is stable is that
@@ -265,7 +274,7 @@ The instruction count and the skipped word match the native CLI:
 
 ```sh
 cargo run --offline --release -q -p prime-cli -- \
-  "firmware/armfir-2025-15270.elf" --steps 4000000 --lenient
+  "firmware/armfir-2025-15270.elf" --steps 4000000 --hle-report
 ```
 
 ## ABI surface used by the page
@@ -281,6 +290,7 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_reg`, `prime_cpsr` | registers for the wall panel |
 | `prime_tail_len/pc/op` | last 64 attempted instructions (same record the CLI prints) |
 | `prime_mmio_count/addr/kind/pc` | first-touch peripheral map |
+| `prime_hle_rows/number/state/count` | service census: every SDKLIB number the firmware called, its call count and its provenance state (0 Derived, 1 Ported, 2 Invented, 3 Unimplemented, 4 Unreached) |
 | `prime_fb_blit` + geometry/version/hash | framebuffer reader |
 | `prime_key_*` | 8×8 key matrix (captured, not delivered) |
 | `prime_scan_*` | RAM-change scan |
