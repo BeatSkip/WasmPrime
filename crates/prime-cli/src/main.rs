@@ -36,7 +36,8 @@
 //! | `--trace N` | print the first N instructions with registers |
 //! | `--trace-all` | dump every instruction to `analysis-trace.txt` |
 //! | `--dump ADDR:LEN` | hex dump of emulated memory (both hex) |
-//! | `--feed PATH` | replay a recorded feed (refused if it names another workspace) |
+//! | `--steps-per-tick N` | instructions per timer tick, i.e. the timer ratio (default 80) |
+//! | `--feed PATH` | replay a recorded feed (refused if it names another workspace or image) |
 //! | `--feed-write PATH` | write the feed this run used |
 //!
 //! # Case study: "why is pc 0?"
@@ -1653,14 +1654,30 @@ fn main() {
     let mut dump: Option<(u32, u32)> = None;
     let mut feed_path: Option<String> = None;
     let mut feed_write: Option<String> = None;
+    // `--steps` when it was given: the flag, not the default, is what may
+    // override a feed's recorded budget (`feed_budget`).
+    let mut steps_flag: Option<u64> = None;
+    let mut steps_per_tick: Option<u32> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--steps" => {
-                max_steps = args
+                let v = args
                     .next()
                     .and_then(|v| v.parse::<u64>().ok())
                     .expect("--steps needs a number");
+                steps_flag = Some(v);
+                max_steps = v;
+            }
+            "--steps-per-tick" => {
+                let v = args.next().expect("--steps-per-tick needs a number");
+                steps_per_tick = Some(match parse_steps_per_tick(&v) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                });
             }
             "--trace" => {
                 trace = args.next().and_then(|v| v.parse::<u64>().ok()).expect("--trace needs a number");
@@ -1717,7 +1734,7 @@ fn main() {
                     "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
                      \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
                      \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]\n\
-                     \x20                [--hle-report]\n\
+                     \x20                [--hle-report] [--steps-per-tick N]\n\
                      \x20                [--feed PATH] [--feed-write PATH]"
                 );
                 return;
@@ -1735,7 +1752,8 @@ fn main() {
     // are no-ops without the flag, so an unflagged run prints exactly what it
     // always did and loads nothing.
     let mut feed = Feed::default_for_boot();
-    feed.image_fnv = image_fingerprint(&image);
+    let image_fnv = image_fingerprint(&image);
+    feed.image_fnv = image_fnv;
     feed.steps = max_steps;
     if let Some(p) = &feed_path {
         let text = match fs::read_to_string(p) {
@@ -1758,13 +1776,35 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        match Feed::decode_checked(&text, workspace_fnv) {
-            Ok(recorded) => feed = recorded,
+        let recorded = match Feed::decode_checked(&text, workspace_fnv) {
+            Ok(recorded) => recorded,
             Err(err) => {
                 eprintln!("feed refused: {err}");
                 std::process::exit(2);
             }
+        };
+        // The rest of the recorded identity, refused through the same path: if
+        // the feed pins another image, replaying this one is another machine.
+        if let Err(err) = check_feed_image(&recorded, image_fnv) {
+            eprintln!("feed refused: {err}");
+            std::process::exit(2);
         }
+        // The recorded budget is an input like the ratio: adopted when the flag
+        // is absent, and an explicit override is called out, not silent.
+        let (budget, note) = feed_budget(steps_flag, recorded.steps, max_steps);
+        if let Some(note) = note {
+            eprintln!("{note}");
+        }
+        max_steps = budget;
+        feed = recorded;
+        // The record this run writes back describes the run it performed.
+        feed.steps = budget;
+    }
+    // The flag overrides the feed's ratio; either way the run records the ratio
+    // it actually used (`--feed-write`), applied to the timer before the first
+    // instruction below.
+    if let Some(n) = steps_per_tick {
+        feed.ticks_per_step = n;
     }
 
     let mut soc = match Soc::boot(&image) {
@@ -1812,10 +1852,14 @@ fn main() {
     );
     println!();
 
-    // The feed is the run's *input*, so it is pushed into the service layer
-    // before the first instruction, and reported only when a flag asked for it:
-    // an unflagged run prints exactly what it printed before.
+    // The feed is the run's *input*, so it is pushed into the service layer and
+    // the timer block before the first instruction, and reported only when a
+    // flag asked for it: an unflagged run prints exactly what it printed before.
     feed.apply_to_svc();
+    // The ratio is time, and time is the timer block's: 80 instructions per
+    // tick in a default run, the feed's recorded value on `--feed`, and the
+    // flag's when `--steps-per-tick` says otherwise.
+    soc.cpu.bus.timer.set_steps_per_tick(feed.ticks_per_step);
     if let Some(p) = &feed_path {
         println!(
             "feed       : {p} (version {FEED_VERSION}, {} key events, workspace 0x{:016x})",
@@ -2306,6 +2350,71 @@ fn main() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Feed replay: the CLI's half of the identity rules, as pure functions
+// ---------------------------------------------------------------------------
+
+/// Refuse a feed recorded against another image — the same rule, and the same
+/// refusal path, as `Feed::decode_checked`'s workspace check.
+///
+/// `0` means "any image": a feed that does not pin one replays anywhere.
+/// Anything else must be the [`image_fingerprint`] of the bytes this run boots,
+/// because the recording is only meaningful against the firmware that produced
+/// it (spec §8.8). A pure function so the rule is tested like the decoder's,
+/// not through a boot.
+fn check_feed_image(feed: &Feed, image_fnv: u64) -> Result<(), String> {
+    if feed.image_fnv != 0 && feed.image_fnv != image_fnv {
+        return Err(format!(
+            "feed was recorded against image 0x{:016x}, but this run boots 0x{:016x}",
+            feed.image_fnv, image_fnv
+        ));
+    }
+    Ok(())
+}
+
+/// The step budget a `--feed` run gets, and the line to print when the record
+/// and the flags disagree.
+///
+/// * `--steps` absent, record nonzero: **adopt** the recording — a replay must
+///   replay the run, not the harness default (P1's review left this open).
+/// * `--steps` given over a different nonzero record: honour the flag and say
+///   so, because a replay at another budget is a different run and its report
+///   must not be read as the recorded one.
+/// * record `0` ("no budget recorded") or equal values: nothing to add.
+fn feed_budget(
+    steps_flag: Option<u64>,
+    recorded: u64,
+    harness_default: u64,
+) -> (u64, Option<String>) {
+    match (steps_flag, recorded) {
+        (None, recorded) if recorded != 0 => (
+            recorded,
+            Some(format!("--feed adopts the recorded budget: {recorded} steps")),
+        ),
+        (Some(given), recorded) if recorded != 0 && given != recorded => (
+            given,
+            Some(format!(
+                "warning: --steps {given} overrides the feed's recorded budget of {recorded} steps"
+            )),
+        ),
+        _ => (steps_flag.unwrap_or(harness_default), None),
+    }
+}
+
+/// Parse `--steps-per-tick N`: executed instructions per timer tick, at least 1.
+///
+/// Zero is refused rather than clamped: a zero ratio stops the clock while the
+/// start bit still claims it runs (`timer::TimerBlock::set_steps_per_tick`
+/// asserts exactly this), and a run that silently used another ratio than the
+/// one recorded is the failure the feed exists to prevent.
+fn parse_steps_per_tick(text: &str) -> Result<u32, String> {
+    match text.trim().parse::<u32>() {
+        Ok(n) if n >= 1 => Ok(n),
+        Ok(_) => Err("--steps-per-tick must be at least 1 instruction per tick".to_string()),
+        Err(_) => Err(format!("--steps-per-tick needs an integer, got {text:?}")),
+    }
+}
+
 fn dump_memory(soc: &mut Soc, addr: u32, len: u32) {
     let mut a = addr;
     let end = addr.wrapping_add(len);
@@ -2358,5 +2467,47 @@ mod tests {
         // bits 10:8. 0x2b10 & 7 == 0, so the unfixed formatter (which used
         // the immediate's low three bits) printed "cmp r0,#0x10".
         assert_eq!(decode_thumb16(0, 0x2b10, &r).hint, "cmp r3,#0x10");
+    }
+
+    // ---- Task 5: the feed's replay semantics, as pure functions ------------
+
+    #[test]
+    fn steps_per_tick_parses_and_refuses_zero() {
+        assert_eq!(parse_steps_per_tick("80"), Ok(80));
+        assert_eq!(parse_steps_per_tick("1"), Ok(1), "one instruction per tick is legal");
+        assert!(parse_steps_per_tick("0").is_err(), "a zero ratio stops the clock");
+        assert!(parse_steps_per_tick("eighty").is_err());
+        assert!(parse_steps_per_tick("-5").is_err());
+    }
+
+    #[test]
+    fn a_feed_recorded_against_another_image_is_refused() {
+        let mut feed = Feed::default_for_boot();
+        feed.image_fnv = 0xdead_beef;
+        let err = check_feed_image(&feed, 0x1234_5678).unwrap_err();
+        assert!(err.contains("image"), "the refusal names the image: {err}");
+        assert!(check_feed_image(&feed, 0xdead_beef).is_ok(),
+            "the recorded image replays");
+        feed.image_fnv = 0;
+        assert!(check_feed_image(&feed, 0x1234_5678).is_ok(),
+            "0 is 'any image', so an unpinned feed still replays");
+    }
+
+    #[test]
+    fn the_recorded_budget_is_adopted_unless_steps_overrides_it() {
+        // No --steps: the recording is the run's input, and the harness says so.
+        let (steps, note) = feed_budget(None, 500_000, 2_000_000);
+        assert_eq!(steps, 500_000, "the recorded budget is adopted");
+        assert!(note.unwrap().contains("adopts"), "and printed");
+        // No --steps and no record (0 = "not recorded"): the harness default.
+        assert_eq!(feed_budget(None, 0, 2_000_000), (2_000_000, None));
+        // An explicit --steps over a recorded budget wins, but is called out:
+        // a replay at another budget is a different run.
+        let (steps, note) = feed_budget(Some(1000), 500_000, 2_000_000);
+        assert_eq!(steps, 1000);
+        assert!(note.unwrap().contains("overrides"));
+        // Same budget, or an unrecorded one: nothing to say.
+        assert_eq!(feed_budget(Some(500_000), 500_000, 2_000_000), (500_000, None));
+        assert_eq!(feed_budget(Some(1000), 0, 2_000_000), (1000, None));
     }
 }
