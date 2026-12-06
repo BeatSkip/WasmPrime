@@ -347,7 +347,6 @@ fn lookup_is_case_insensitive_and_ignores_the_drive_separator() {
     assert!(vfs.resolve("a:/window/system/sdklib.dll").is_some());
     assert!(vfs.resolve("A:\\WINDOW\\SYSTEM\\NOPE.DLL").is_none());
 }
-```
 
 #[test]
 fn a_name_outside_dos_8_3_reaches_the_file_that_is_there() {
