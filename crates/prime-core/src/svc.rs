@@ -170,8 +170,13 @@
 //! 0x100ec _OpenFile           (path,mode) → handle 0x1000+index for the built-in
 //!                              table, 0 (and last error 0x02) otherwise
 //! 0x100ef _CloseFile          (handle) → 1, releases the handle
-//! 0x100cb _filesize           (handle) → size (0: the table carries no bytes)
-//! 0x100f0 _ReadFile           (handle,buf,n) → 0 bytes: every file is empty
+//! 0x100cb _filesize           (handle) → the open file's size (real bytes for
+//!                              workspace files, 0 for built-in entries)
+//! 0x100f0 _ReadFile           (handle,buf,n) → n bytes copied from the cursor,
+//!                              which advances; 0 at EOF
+//! 0x102a7 CreateFile          (name,…) → a handle onto the workspace VFS's
+//!                              file (0 when the file or the workspace is
+//!                              absent)
 //! 0x100e3 _agetcurdir         (buf,len) → writes "A:\", returns the length
 //! 0x10270 _wfindfirst         (UTF16 pattern, ctx*, attrib_mask) → 0 when the
 //!                              first match was written into the context, -1
@@ -189,12 +194,17 @@
 //!
 //! ## The file table, honestly
 //!
-//! `prime-core` compiles for wasm, so the service layer cannot read host files:
-//! the seam has no byte source. `_OpenFile` therefore serves a tiny in-RAM table
-//! (the drive root, `DUMMY.DAT`, `WINDOW`, `WINDOW\SYSTEM`, `SDKLIB.DLL`) whose
-//! entries all have length 0, which is enough for the firmware's probes to take
-//! its "opened it, it is empty" paths instead of dereferencing a NULL handle.
-//! Plumbing real bytes in needs an accessor on `Bus`/`Soc` (not this file).
+//! `prime-core` compiles for wasm, so the service layer cannot read host files
+//! at *runtime*: the byte source is the workspace, loaded once by the driver
+//! ([`attach_workspace`], `Vfs::from_dir` at attach time) and owned by the
+//! service layer from then on. `_OpenFile` and `CreateFile` resolve the path
+//! against it and keep the real bytes in an emulator-side [`OpenFile`]; with
+//! no workspace attached, `_OpenFile` falls back to a tiny in-RAM table (the
+//! drive root, `DUMMY.DAT`, `WINDOW`, `WINDOW\SYSTEM`, `SDKLIB.DLL`) whose
+//! entries all have length 0, which is enough for the firmware's probes to
+//! take its "opened it, it is empty" paths instead of dereferencing a NULL
+//! handle — and keeps a no-workspace boot on exactly the paths it always
+//! took. The find services answer their error contract (`-1`) instead.
 //!
 //! `GetSysTime` fills the 16-byte struct `{Year,Month,DayOfWeek,Day,Hour,
 //! Minute,Second,Milliseconds}` (all `u16`) from a deterministic virtual clock:
@@ -696,6 +706,24 @@ struct FindHandle {
     attrib_mask: u32,
 }
 
+/// One open file, emulator side: the guest holds `handle`, the bytes live
+/// here. `bytes` came either from the attached workspace ([`attach_workspace`])
+/// or from the byte-less built-in table; `pos` is the read cursor
+/// (`_ReadFile` copies from it and advances it,
+/// refs/primeshim/src/filesystem.c:1586).
+pub struct OpenFile {
+    /// The handle the guest sees (`0x1000 + index` for built-in entries,
+    /// `0x2000 + n` upward for workspace files).
+    pub handle: u32,
+    /// The file's normalised DOS path — also the dedup key: opening the same
+    /// path twice yields the same handle, as this layer always has.
+    pub path: String,
+    /// The file's contents; empty for built-in table entries.
+    pub bytes: Vec<u8>,
+    /// Read position, advanced by this module's `_ReadFile` arm.
+    pub pos: usize,
+}
+
 struct State {
     generation: u32,
     arena_start: u32,
@@ -723,12 +751,17 @@ struct State {
     strings: Vec<(u32, u32)>,
     /// Virtual milliseconds accumulated by `OSSleep`.
     slept_ms: u64,
-    /// Tiny in-RAM file table: `(normalised name, size)`. No bytes: the crate
-    /// stays pure so it can also be compiled to wasm, so a real byte source has
-    /// to be plumbed through the seam before files can carry contents.
+    /// Tiny in-RAM file table: `(normalised name, size)`. This is the
+    /// no-workspace fallback — entries exist so the firmware's probes take
+    /// their "opened it, it is empty" paths; the size is always 0 because the
+    /// bytes, when there are any, come from the attached workspace instead.
     files: Vec<(String, u32)>,
-    /// Open file handles: `(handle, file index, position)`.
-    open_files: Vec<(u32, usize, u32)>,
+    /// Open files: the guest's handle, the path it was opened by, its bytes
+    /// (empty for built-in table entries), and the read cursor.
+    open_files: Vec<OpenFile>,
+    /// Next handle for a workspace-backed open (built-in entries keep their
+    /// `0x1000 + index` handles; these start above that range).
+    next_open_handle: u32,
     /// Live directory enumerations (`_wfindfirst`), bounded by
     /// [`FIND_HANDLE_CAP`].
     find_handles: Vec<FindHandle>,
@@ -769,6 +802,7 @@ impl State {
             slept_ms: 0,
             files: Vec::new(),
             open_files: Vec::new(),
+            next_open_handle: 0x2000,
             find_handles: Vec::new(),
             debug_log: Vec::new(),
             process_desc: 0,
@@ -914,8 +948,36 @@ impl State {
         addr
     }
 
-    /// Look up (or lazily open) a file in the built-in table.
+    /// Look up (or lazily open) a file: the attached workspace first, then the
+    /// byte-less built-in table.
+    ///
+    /// The reference opens the real file (`_OpenFile`,
+    /// refs/primeshim/src/filesystem.c:1450) and sizes it from the stream; with
+    /// a workspace attached we do exactly that, with the VFS as the byte
+    /// source. Without one, the built-in table keeps the old behaviour (the
+    /// entry exists, its length is 0) so the no-workspace boot takes the same
+    /// paths it always did.
     fn open_file(&mut self, name: &str) -> u32 {
+        let key = normalise_path(name);
+        // One open file per path, whichever source served it: a second open
+        // of the same file returns the first handle (and its cursor).
+        if let Some(open) = self.open_files.iter().find(|f| f.path == key) {
+            return open.handle;
+        }
+        let bytes = WORKSPACE
+            .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(name)));
+        if let Some(bytes) = bytes {
+            let handle = self.next_open_handle;
+            self.next_open_handle += 1;
+            self.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
+            return handle;
+        }
+        self.open_builtin(&key)
+    }
+
+    /// Open an entry of the byte-less built-in table (see the module docs):
+    /// no workspace is attached, or the workspace does not know the name.
+    fn open_builtin(&mut self, key: &str) -> u32 {
         if self.files.is_empty() {
             // What the shim's runtime supplies, minus the bytes: the firmware
             // needs the current directory and its data file to exist so that
@@ -930,25 +992,22 @@ impl State {
                 self.files.push((name.to_string(), size));
             }
         }
-        let key = normalise_path(name);
-        let index = match self.files.iter().position(|(n, _)| *n == key) {
+        let index = match self.files.iter().position(|(n, _)| n == key) {
             Some(index) => index,
             None => return 0,
         };
-        if let Some((handle, _, _)) = self.open_files.iter().find(|(_, i, _)| *i == index) {
-            return *handle;
-        }
         let handle = 0x1000 + index as u32;
-        self.open_files.push((handle, index, 0));
+        self.open_files.push(OpenFile { handle, path: key.to_string(), bytes: Vec::new(), pos: 0 });
         handle
     }
 
+    /// The open file's size: the real byte count for workspace files, 0 for
+    /// built-in entries (`_filesize`, refs/primeshim/src/filesystem.c:1173).
     fn file_size(&self, handle: u32) -> u32 {
         self.open_files
             .iter()
-            .find(|(h, _, _)| *h == handle)
-            .and_then(|(_, index, _)| self.files.get(*index))
-            .map(|(_, size)| *size)
+            .find(|f| f.handle == handle)
+            .map(|f| f.bytes.len() as u32)
             .unwrap_or(0)
     }
 
@@ -1257,6 +1316,8 @@ mod s {
     // directory enumeration over the attached workspace VFS
     pub const FIND_FIRST: u32 = 0x10270;
     pub const FIND_NEXT: u32 = 0x10271;
+    // stream I/O over the attached workspace VFS
+    pub const CREATE_FILE: u32 = 0x102a7;
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -2110,18 +2171,72 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             }
             (handle, true)
         }
-        s::CLOSE_FILE => match st.open_files.iter().position(|(h, _, _)| *h == a0) {
-            Some(pos) => {
-                st.open_files.remove(pos);
-                (1, true)
+        s::CLOSE_FILE => {
+            // _CloseFile (refs/primeshim/src/filesystem.c:1548) fcloses and
+            // answers 0; this layer answers 1 for a handle it held (the
+            // divergence the state table records) and 0 for anyone else's.
+            match st.open_files.iter().position(|f| f.handle == a0) {
+                Some(pos) => {
+                    st.open_files.remove(pos);
+                    (1, true)
+                }
+                None => (0, true),
             }
-            None => (0, true),
-        },
+        }
         s::FILESIZE => (st.file_size(a0), true),
         s::READ_FILE => {
-            // Every entry in the built-in table is empty, so a read is an
-            // immediate EOF. This is where a real byte source would land.
-            (0, true)
+            // _ReadFile(stream, ptr, size) — refs/primeshim/src/filesystem.c:1586:
+            // copy from the current position, advance it, answer the bytes
+            // read (0 at EOF). Workspace-backed files carry real bytes;
+            // built-in table entries are empty, so they still answer EOF at
+            // once — the answer this arm always gave.
+            if a1 == 0 {
+                return (0, true); // the reference refuses a NULL buffer
+            }
+            let n = match st.open_files.iter_mut().find(|f| f.handle == a0) {
+                Some(f) => {
+                    let n = (a2 as usize).min(f.bytes.len().saturating_sub(f.pos));
+                    for i in 0..n {
+                        cpu.bus.write8(a1 + i as u32, f.bytes[f.pos + i] as u32);
+                    }
+                    f.pos += n;
+                    n
+                }
+                None => 0,
+            };
+            (n as u32, true)
+        }
+        s::CREATE_FILE => {
+            // SDKLIB_CreateFile(name) — refs/primeshim/src/system_shim.c:1016:
+            // open the named stream and hand back a handle. The reference
+            // opens a device; we open the attached workspace's file, which is
+            // primeu2's regular-file CreateFile path
+            // (refs/primeu2/PrimU/svc_devices.cpp:392). An absent file — or
+            // no workspace at all — answers 0, this layer's invalid-handle
+            // convention (primeu2 answers INVALID_HANDLE_VALUE there), and
+            // also what this number answered before it was implemented, so a
+            // no-workspace boot is unchanged.
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX);
+            if path.is_empty() {
+                st.last_error = OS_ERR_FILE_NOT_FOUND;
+                return (0, true);
+            }
+            let key = normalise_path(&path);
+            if let Some(open) = st.open_files.iter().find(|f| f.path == key) {
+                st.last_error = OS_ERR_OK;
+                return (open.handle, true);
+            }
+            let bytes = WORKSPACE
+                .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(&path)));
+            let Some(bytes) = bytes else {
+                st.last_error = OS_ERR_FILE_NOT_FOUND;
+                return (0, true);
+            };
+            let handle = st.next_open_handle;
+            st.next_open_handle += 1;
+            st.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
+            st.last_error = OS_ERR_OK;
+            (handle, true)
         }
 
         // ---- directory enumeration over the attached workspace -----------
@@ -2330,10 +2445,11 @@ pub fn state(number: u32) -> ServiceState {
         s::AGETCURDIR => Invented { reference: "refs/primeshim/src/syscall_stubs.c:233 (weak return 0; we write A:\\ and return its length)" },
         s::FIND_FIRST => Ported { reference: "refs/primeshim/src/filesystem.c:1023 (_wfindfirst: UTF-16 pattern, attrib_mask) and :400-471 (find_context_t; the opaque field +0x00 holds an emulator-side index, never the reference's host DIR*)" },
         s::FIND_NEXT => Ported { reference: "refs/primeshim/src/filesystem.c:1031 (_wfindnext delegates to _afindnext) and :983 (return 0 on a match, -1 when the directory is exhausted); the context is filled as :955-980 describes — the 8.3 short name generated by :744, the long name in filename_lfn, ATTR_DIR at +0x25" },
-        s::OPEN_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1450 (the reference opens real files; we serve a byte-less in-RAM table until the VFS lands)" },
+        s::OPEN_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1450 (_OpenFile opens the real file and sizes it; the attached workspace VFS is the byte source, and the byte-less built-in table serves only when no workspace is attached)" },
         s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
-        s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (every built-in entry is empty, so a read is the reference's EOF answer: 0)" },
-        s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1502 (the entry's size; every built-in entry is 0 today)" },
+        s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
+        s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1173 (_filesize answers the open file's size; workspace-backed entries carry the file's real length, built-in entries 0)" },
+        s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; we open the workspace VFS's file as primeu2's regular-file CreateFile does, refs/primeu2/PrimU/svc_devices.cpp:392 — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention)" },
 
         _ => Unimplemented { reason: "no implementation yet" },
     }

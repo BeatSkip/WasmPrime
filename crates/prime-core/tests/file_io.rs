@@ -1,0 +1,90 @@
+// Task 7: real file bytes behind CreateFile / ReadFile / FileSize.
+mod support;
+use prime_core::svc;
+use prime_core::vfs::Vfs;
+use support::{boot, call, scratch, workspace, SERIAL};
+
+/// `SDKLIB_CreateFile` (refs/primeu2/PrimU/interrupts.h:685; the live census
+/// reaches it at 0x102a7). primeshim's prototype is
+/// `uint32_t SDKLIB_CreateFile(const char *name)`
+/// (refs/primeshim/src/system_shim.c:1016).
+const CREATE_FILE: u32 = 0x102a7;
+/// `SDKLIB__filesize` (loader file table).
+const FILE_SIZE: u32 = 0x100cb;
+/// `SDKLIB__ReadFile` (refs/primeshim/src/filesystem.c:1586).
+const READ_FILE: u32 = 0x100f0;
+/// `SDKLIB__CloseFile` (refs/primeshim/src/filesystem.c:1548).
+const CLOSE_FILE: u32 = 0x100ef;
+
+/// Size of the committed `workspace/A/WINDOW/SYSTEM/SDKLIB.DLL`, pinned with
+/// `stat -c%s`: the size must come from the file, not from any built-in table.
+const WORKSPACE_SDKLIB_LEN: u32 = 30208;
+
+/// Write a NUL-terminated ASCII string into a scratch slot, return its guest
+/// address (`CreateFile` takes a `const char *`, so no UTF-16 here).
+fn write_cstr(soc: &mut prime_core::Soc, slot: u32, text: &str) -> u32 {
+    let addr = scratch(soc, slot);
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        soc.cpu.bus.write8(addr + i as u32, *b as u32);
+    }
+    soc.cpu.bus.write8(addr + text.len() as u32, 0);
+    addr
+}
+
+/// `CreateFile(name, desired_access, share_mode, disposition)` — the Win32
+/// shape primeu2 binds (refs/primeu2/PrimU/svc_devices.cpp:392). Our arm
+/// reads the name; the rest is the caller's bookkeeping.
+fn create_file(soc: &mut prime_core::Soc, path: &str) -> u32 {
+    let name = write_cstr(soc, 1, path);
+    call(soc, CREATE_FILE, [name, 0x8000_0000, 0, 3]) // GENERIC_READ, share 0, OPEN_EXISTING
+}
+
+/// `_filesize(handle)` → the file's size in bytes.
+fn file_size(soc: &mut prime_core::Soc, handle: u32) -> u32 {
+    call(soc, FILE_SIZE, [handle, 0, 0, 0])
+}
+
+/// `_ReadFile(handle, buf, 16)` → the bytes that actually arrived.
+///
+/// The buffer is read back straight from the DRAM window (as
+/// `support::read_cstr` does): `Bus::read8` needs `&mut` for MMIO
+/// bookkeeping, and a read-back of data the service just wrote must not
+/// create device traffic.
+fn read_first_16(soc: &mut prime_core::Soc, handle: u32) -> Vec<u8> {
+    let buf = scratch(soc, 2);
+    let n = call(soc, READ_FILE, [handle, buf, 16, 0]);
+    let base = soc.cpu.bus.base;
+    let ram = &soc.cpu.bus.ram;
+    let off = buf.wrapping_sub(base) as usize;
+    if off + n as usize > ram.len() {
+        return Vec::new();
+    }
+    ram[off..off + n as usize].to_vec()
+}
+
+/// `_CloseFile(handle)` → 1 when the handle was open, else 0.
+fn close_file(soc: &mut prime_core::Soc, handle: u32) -> u32 {
+    call(soc, CLOSE_FILE, [handle, 0, 0, 0])
+}
+
+#[test]
+fn opening_the_real_sdklib_dll_returns_its_bytes_and_size() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    svc::attach_workspace(Vfs::from_dir(&workspace()).unwrap());
+    let mut soc = boot().unwrap();
+    let handle = create_file(&mut soc, "A:\\WINDOW\\SYSTEM\\SDKLIB.DLL");
+    assert_ne!(handle, 0, "the file exists in the workspace");
+    let size = file_size(&mut soc, handle);
+    assert_eq!(size, WORKSPACE_SDKLIB_LEN, "size comes from the file, not the built-in table");
+    assert_eq!(read_first_16(&mut soc, handle).len(), 16);
+    assert_eq!(close_file(&mut soc, handle), 1);
+}
+
+#[test]
+fn a_missing_file_is_an_error_and_leaves_no_handle() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    svc::attach_workspace(Vfs::from_dir(&workspace()).unwrap());
+    let mut soc = boot().unwrap();
+    assert_eq!(create_file(&mut soc, "A:\\NOPE.DAT"), 0);
+    assert_eq!(svc::open_file_count(), 0);
+}
