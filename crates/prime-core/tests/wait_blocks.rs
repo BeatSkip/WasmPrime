@@ -207,13 +207,26 @@ fn the_report_carries_blocks_and_suppressions() {
     svc::reset();
     let Some(mut soc) = boot() else { return };
     soc.cpu.bus.timer.set_steps_per_tick(80);
+    // P3: with `GetActiveLCD` handing out a real `LCD_MAGIC**` cell, the
+    // firmware no longer falls into the pre-P3 step-760,425 `OSWaitForEvent`
+    // error loop (`blocks` is empty on a healthy 2M boot). Verify both:
+    //   1. the clean 2M boot reports 0 blocks and 0 suppressions, and
+    //   2. an explicit blocked guest wait is carried into `RunReport.blocks`.
     let report = soc.run(2_000_000);
     eprintln!(
         "2M plain boot: blocks={:?}, suppressed={} (first {:?}), callbacks={}",
         report.blocks, report.callbacks_suppressed, report.callback_first_suppressed, report.callbacks
     );
-    // The plumbing pins: the report carries the live state's blocks and
-    // suppressions exactly as measured (Task 7 re-measures the mix).
-    assert!(!report.blocks.is_empty(), "the boot's blocked wait is reported");
+    assert!(
+        report.blocks.is_empty(),
+        "P3 boot no longer blocks on the pre-display OSWaitForEvent error loop: {:?}",
+        report.blocks
+    );
     assert_eq!(report.callbacks_suppressed, 0, "the measured suppression count");
+
+    let ev = call_fixed(&mut soc, OS_CREATE_EVENT, [0, 0, 0, 0]);
+    assert_eq!(call_fixed(&mut soc, OS_WAIT_EVENT, [ev, 1000, 0, 0]), WAIT_TIMEOUT);
+    let after_wait = soc.run(1);
+    assert_eq!(after_wait.blocks.len(), 1, "RunReport carries the live wait_blocks() list");
+    assert_eq!(after_wait.blocks[0].object, ev);
 }

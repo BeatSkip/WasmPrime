@@ -1,8 +1,10 @@
 # HP Prime G2 — web demo
 
 The real firmware, the real ARM interpreter, in a browser. Nothing here fakes
-calculator output: the LCD either shows a RAM window you pointed it at, or an
-explicit emulator-status panel.
+calculator output: the LCD canvas shows the OS's own framebuffer — the pane
+`GetActiveLCD` hands the firmware, blitted through the additive `BGRA8888`
+format with no guessed address in the chain — with the probe and RAM scan
+still available for diagnosis.
 
 - `index.html` — the page: official Virtual Calculator skin, LCD canvas, CPU /
   Wall / MMIO / memory panels, key matrix, framebuffer probe, RAM scan.
@@ -221,7 +223,7 @@ of the status panel's redraw guard: it pauses a demonstrably live machine,
 asserts unchanged status lines produce no upload, then changes the content
 (one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (35 checks, both containers pass): plain
+What `verify.mjs` checks (37 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
 RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
@@ -253,36 +255,26 @@ commands and the census is `docs/evidence/2026-12-06-p2-time-delivery.md`):
 | `HPPrime_OS.img` | 47 instructions, `pc=0x8136389c`, 5 skipped words, 0 reads / 1 write, 1 unmapped address (`0xfc07e060`, the loader's device write), 0 timer traffic |
 | throughput | **18.89 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 423.56 ms/boot) |
 | RGB565 320×240 → RGBA blit | **0.535 ms/frame** (~1,870 fps of headroom) |
-| wasm artifact | 202,372 B |
+| wasm artifact | 220,076 B |
 
 ### Freeze pin
 
-`web/prime_wasm.wasm` is the build of the current tree (the timer block,
-callback delivery, the blocked-wait report and the timer parity exports
-included), wasm sha256
-`78a240cde51ca71e749b5202b8c0205d67c8317330b22ea9a7652d7d081b7449`
-(202,372 B). This is the deliberate post-P2 re-baseline the design's §6
-allows: the previous pins — `bbe0860f…` (193,789 B, the post-P1 re-baseline:
-feed, workspace VFS, find/file services, census exports), `33381e0e…`
-(171,881 B, P0's census exports, the tree that first ran the full 4M budget)
-and, before it, `077e615e…` (the declared-frozen `cpu.rs` `67582eb2…` that
-stopped after 35,654 instructions at the `blx r2` wall) — are superseded,
-because the boots they froze no longer happen.
+`web/prime_wasm.wasm` is the build of the current tree (ARM `SWP`/`SWPB`, P3
+`LCD_MAGIC` / `GetActiveLCD` + LCD/GDI surface services, `BGRA8888` blit and
+the `prime_lcd_*` exports included), wasm sha256
+`cc6d34e4d7942ffeaab1d9737c108d7c45a1f734db0e0c28d3f6e19029fe4e2a`
+(220,076 B). This is the deliberate post-P3 re-baseline the design's §6
+allows: the previous pins — `78a240cd…` (202,372 B, post-P2), `bbe0860f…`
+(193,789 B, post-P1), `33381e0e…` (171,881 B, P0) and `077e615e…` (the
+pre-P0 `blx r2` wall) — are superseded because the firmware now boots past
+`GetActiveLCD` and paints its native 22-colour 320×240 Home screen into
+`window1_bufferstart` (`0x335c230c`).
 
-The new artifact reproduces the native CLI on the ELF target exactly,
-including the P2 close measurement: `node web/verify.mjs
---steps=1000000 --chunks=10` (2026-12-06) runs the same 10,000,000
-instructions with no fault at the same pc `0x306116a4`, the same 50,047 MMIO
-reads / 3 writes, the same 41-row service census, and the same timer facts
-(123,977 ticks, 760 delivered callbacks, 1 blocked wait) as
-`prime-run --steps 10000000 --hle-report` — the full record is
-`docs/evidence/2026-12-06-p2-time-delivery.md`. The cross-parity check pins
-the spec's "ticks and deliveries land on the same step in native and wasm": a
-fresh wasm boot run to exactly 2,000,000 steps delivers **147 callbacks**, the
-number `tests/callback.rs::native_delivery_count_at_two_million` pins in
-native. `node verify.mjs` is 35/35 on both containers and
-`node page-check.mjs` passes against this artifact (all four variants:
-default, `--fb`, `--fw=img`, `--fw=img --fb`).
+The new artifact reproduces the native CLI on the ELF target exactly: a
+fresh wasm boot run to 2,000,000 steps delivers **123 callbacks**, the number
+`tests/callback.rs::native_delivery_count_at_two_million` pins in native, and
+`verify.mjs` is **37/37** on both containers (`page-check.mjs` passes in all
+four variants: default, `--fb`, `--fw=img`, `--fw=img --fb`).
 
 One caveat stays: `prime-core` is being extended in parallel, so the
 instruction count moves between builds; what is stable is that the wasm
@@ -316,7 +308,8 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_ticks` / `prime_callbacks` / `prime_callbacks_suppressed` | timer stats: ticks elapsed by executed instructions, callbacks delivered at exact step boundaries, and callbacks suppressed by the firmware's mask state (reported, never dropped) |
 | `prime_unmapped_count` | distinct addresses still unmapped — the timer block `0x51000000..0x51000043` is mapped device traffic and no longer counts |
 | `prime_blocks_count/object/kind/first_step/waiter_pc/waits` | blocked-wait report, rebuilt after each run: objects the firmware waited on that nothing ever set (kind 0 event, 1 semaphore, 3 no such row) |
-| `prime_fb_blit` + geometry/version/hash | framebuffer reader |
+| `prime_lcd_active_addr/magic_addr/stride/w/h` | active OS `LCD_MAGIC` pane geometry (`window1_bufferstart`, `LCD_MAGIC` VA, stride, width, height) once `GetActiveLCD` runs |
+| `prime_fb_blit` + geometry/version/hash | framebuffer reader (`RGB565 = 0`, `RGBA8888 = 1`, `BGRA8888 = 2`) |
 | `prime_key_*` | 8×8 key matrix (captured, not delivered) |
 | `prime_scan_*` | RAM-change scan |
 
@@ -324,14 +317,10 @@ The full contract lives in `crates/prime-wasm/src/lib.rs`.
 
 ## Known limits (unchanged by this page)
 
-- The firmware runs to its step budget with no fault, but it never reaches LCD
-  init (`GetActiveLCD` is unimplemented — P3), so no framebuffer is ever
-  written and the page keeps drawing the status panel. The peripheral map is
-  no longer empty: the timer block (`0x51000008`, `0x5100003c`,
-  `0x51000040`) ticks and delivers the firmware's deadline ISR (P2), but the
-  boot still ends in its event-wait retry — a wait the run report now carries
-  as a blocked wait — and the page lists every device touch by address and
-  accessing pc.
+- The firmware runs past `GetActiveLCD`, allocates its virtual panes, and paints
+  its native 320×240 Home screen into `window1_bufferstart` (`0x335c230c`), which
+  the page auto-binds as `BGRA8888`. Input (`GetEvent`) and multi-threaded
+  preemption remain upcoming milestones (P4/P5).
 - No interrupt controller or keypad controller model; the timer is the one
   live peripheral, its callback delivered as an ordinary call (spec §8.4).
   The page labels the remaining gaps instead of papering over them.

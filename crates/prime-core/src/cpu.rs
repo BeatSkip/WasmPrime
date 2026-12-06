@@ -466,8 +466,11 @@ impl Cpu {
             self.msr(ins, val);
             return Ok(());
         }
-        // multiplies and extra load/stores
+        // multiplies, SWP/SWPB, and extra load/stores
         if ins & 0x0e00_0090 == 0x0000_0090 {
+            if ins & 0x0fb0_0ff0 == 0x0100_0090 {
+                return self.arm_swp(ins);
+            }
             if ins & 0x0fc0_00f0 == 0x0000_0090 {
                 return self.arm_mul(ins, pc);
             }
@@ -575,6 +578,29 @@ impl Cpu {
         if mask & 8 != 0 {
             self.cpsr = (self.cpsr & 0x00ff_ffff) | (value & 0xff00_0000);
         }
+    }
+
+    fn arm_swp(&mut self, ins: u32) -> Result<(), Fault> {
+        let byte = (ins >> 22) & 1 == 1;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let rd = ((ins >> 12) & 0xf) as usize;
+        let rm = (ins & 0xf) as usize;
+        let addr = self.r[rn];
+        let src = self.r[rm];
+        let old = if byte {
+            let v = self.read8(addr) & 0xff;
+            self.write8(addr, src & 0xff);
+            v
+        } else {
+            let rot = (addr & 3) * 8;
+            let v = self.read32(addr & !3).rotate_right(rot);
+            self.write32(addr & !3, src);
+            v
+        };
+        if rd != 15 {
+            self.r[rd] = old;
+        }
+        Ok(())
     }
 
     fn arm_mul(&mut self, ins: u32, _pc: u32) -> Result<(), Fault> {

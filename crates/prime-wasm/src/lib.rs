@@ -74,6 +74,7 @@ static mut SOC: Option<Soc> = None;
 /// Framebuffer formats accepted by [`prime_fb_blit`].
 const FB_RGB565: u32 = 0;
 const FB_RGBA8888: u32 = 1;
+const FB_BGRA8888: u32 = 2;
 
 const FB_MAX_W: usize = 320;
 const FB_MAX_H: usize = 240;
@@ -755,10 +756,57 @@ pub extern "C" fn prime_fb_addr() -> u32 {
     state().fb_addr
 }
 
+/// Guest VA of the active pane's pixel buffer (`LCD_MAGIC.window1_bufferstart`),
+/// or 0 when no LCD service has initialised a pane on the current machine yet.
+#[no_mangle]
+pub extern "C" fn prime_lcd_active_addr() -> u32 {
+    machine()
+        .and_then(|soc| prime_core::svc::active_lcd(&soc.cpu))
+        .map(|lcd| lcd.buffer_va)
+        .unwrap_or(0)
+}
+
+/// Guest VA of the active pane's 20-byte `LCD_MAGIC` header (0 when uninitialised).
+#[no_mangle]
+pub extern "C" fn prime_lcd_magic_addr() -> u32 {
+    machine()
+        .and_then(|soc| prime_core::svc::active_lcd(&soc.cpu))
+        .map(|lcd| lcd.magic_va)
+        .unwrap_or(0)
+}
+
+/// Active pane row stride in bytes (`LCD_MAGIC.bytes_per_line`, 1280 for the
+/// real 320x240 32bpp pane; 0 when uninitialised).
+#[no_mangle]
+pub extern "C" fn prime_lcd_stride() -> u32 {
+    machine()
+        .and_then(|soc| prime_core::svc::active_lcd(&soc.cpu))
+        .map(|lcd| lcd.stride as u32)
+        .unwrap_or(0)
+}
+
+/// Active pane width in pixels (`LCD_MAGIC.x_res`, 0 when uninitialised).
+#[no_mangle]
+pub extern "C" fn prime_lcd_w() -> u32 {
+    machine()
+        .and_then(|soc| prime_core::svc::active_lcd(&soc.cpu))
+        .map(|lcd| lcd.width as u32)
+        .unwrap_or(0)
+}
+
+/// Active pane height in pixels (`LCD_MAGIC.y_res`, 0 when uninitialised).
+#[no_mangle]
+pub extern "C" fn prime_lcd_h() -> u32 {
+    machine()
+        .and_then(|soc| prime_core::svc::active_lcd(&soc.cpu))
+        .map(|lcd| lcd.height as u32)
+        .unwrap_or(0)
+}
+
 /// Convert an emulated memory window into the ABI's RGBA buffer.
 ///
 /// * `addr`   emulated start address (e.g. `0x8000_0000 + offset`)
-/// * `format` 0 = RGB565 little-endian, 1 = RGBA8888
+/// * `format` 0 = RGB565 little-endian, 1 = RGBA8888, 2 = BGRA8888 (`0xFFRRGGBB` LE)
 /// * `stride` bytes per row, 0 to mean tightly packed (`w * bpp`)
 /// * `w`,`h`  up to 320x240
 ///
@@ -775,7 +823,7 @@ pub extern "C" fn prime_fb_blit(addr: u32, format: u32, stride: u32, w: u32, h: 
     }
     let bpp: usize = match format {
         FB_RGB565 => 2,
-        FB_RGBA8888 => 4,
+        FB_RGBA8888 | FB_BGRA8888 => 4,
         _ => return 3,
     };
     let min_stride = w as usize * bpp;
@@ -810,6 +858,7 @@ pub extern "C" fn prime_fb_blit(addr: u32, format: u32, stride: u32, w: u32, h: 
                     let b = (px & 0x1f) as u32 * 255 / 31;
                     (r as u8, g as u8, b as u8)
                 }
+                FB_BGRA8888 => (src[i + 2], src[i + 1], src[i]),
                 _ => (src[i], src[i + 1], src[i + 2]),
             };
             st.fb[out] = r;

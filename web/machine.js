@@ -24,8 +24,8 @@ export const LCD_BYTES_RGB565 = LCD_WIDTH * LCD_HEIGHT * 2; // 153_600
 export const LCD_BYTES_RGBA8888 = LCD_WIDTH * LCD_HEIGHT * 4; // 307_200
 
 /** Framebuffer formats understood by prime_fb_blit. */
-export const FB_FORMAT = { rgb565: 0, rgba8888: 1 };
-export const FB_FORMAT_NAMES = ['RGB565', 'RGBA8888'];
+export const FB_FORMAT = { rgb565: 0, rgba8888: 1, bgra8888: 2 };
+export const FB_FORMAT_NAMES = ['RGB565', 'RGBA8888', 'BGRA8888'];
 
 /** Firmware kept in `../firmware/`, one copy for the CLI, the wasm build and the page. */
 export const FIRMWARE = {
@@ -260,6 +260,41 @@ export class PrimeMachine {
   }
 
   /**
+   * Read the active LCD pane geometry reported by the guest's `GetActiveLCD`
+   * service (`null` until the OS calls `GetActiveLCD`).
+   */
+  activeLcd() {
+    if (typeof this.ex.prime_lcd_active_addr !== 'function') return null;
+    const addr = u32(this.ex.prime_lcd_active_addr());
+    if (!addr) return null;
+    return {
+      addr,
+      magicAddr: u32(this.ex.prime_lcd_magic_addr()),
+      stride: u32(this.ex.prime_lcd_stride()),
+      width: u32(this.ex.prime_lcd_w()),
+      height: u32(this.ex.prime_lcd_h()),
+      format: FB_FORMAT.bgra8888,
+    };
+  }
+
+  /**
+   * Point the framebuffer blit at the active OS LCD pane (`window1_bufferstart`
+   * + `BGRA8888` + `bytes_per_line`), returning the geometry or `null` if the
+   * OS has not initialised `GetActiveLCD` yet.
+   */
+  syncActiveLcd() {
+    const lcd = this.activeLcd();
+    if (!lcd || !lcd.width || !lcd.height) return null;
+    return this.setFramebuffer({
+      addr: lcd.addr,
+      format: FB_FORMAT.bgra8888,
+      stride: lcd.stride,
+      width: lcd.width,
+      height: lcd.height,
+    });
+  }
+
+  /**
    * Convert the configured window into RGBA inside wasm memory.
    * Returns { status, version, changed, w, h, ptr, len }.
    * status: 0 ok, 1 outside RAM, 2 no machine, 3 bad format/geometry.
@@ -386,5 +421,5 @@ export function firmwareFromQuery(search) {
 
 /** Bytes-per-pixel for a format id. */
 export function bytesPerPixel(format) {
-  return format === FB_FORMAT.rgba8888 ? 4 : 2;
+  return format === FB_FORMAT.rgba8888 || format === FB_FORMAT.bgra8888 ? 4 : 2;
 }

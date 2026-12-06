@@ -565,6 +565,21 @@ fn decode_arm(pc: u32, ins: u32, r: &[u32; 16]) -> Decoded {
         }
         return d;
     }
+    // SWP / SWPB (`cond 0001 0B00 Rn Rd 0000 1001 Rm`)
+    if ins & 0x0fb0_0ff0 == 0x0100_0090 {
+        let byte = ins & 0x0040_0000 != 0;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let rd = ((ins >> 12) & 0xf) as usize;
+        let rm = (ins & 0xf) as usize;
+        let ea = hi(r, rn);
+        d.hint = format!(
+            "{}{sfx} r{rd},r{rm},[r{rn}]",
+            if byte { "swpb" } else { "swp" }
+        );
+        d.mem = Some((ea, if byte { 1 } else { 4 }, true));
+        d.load_rt = Some(rd);
+        return d;
+    }
     // multiply / multiply-accumulate (`mul rd, rm, rs`)
     if ins & 0x0fc0_00f0 == 0x0000_0090 {
         let acc = ins & 0x0020_0000 != 0;

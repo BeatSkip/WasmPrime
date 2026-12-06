@@ -20,21 +20,24 @@ tools/              build helpers
 ## What runs today
 
 `firmware/armfir-2025-15270.elf` boots, executes 10,000,000 instructions with
-**zero undecoded words** and no fault — and the timer block at `0x51000000`
-now ticks by executed instructions and delivers the firmware's interrupt
-callback as an ordinary call at exact step boundaries: the firmware arms it at
-step 81,808, and at 10M steps the boot has seen 123,977 ticks and 760 delivered
-callbacks (one per 13,040-step cycle, zero suppressed), the OS tick global
-advancing by exactly 10 per delivery. The boot still ends in the OS's
-event-wait retry — but the wait is now a *reported block* (the boot's own
-event, 7,798 timeout waits from step 760,425, never set) instead of a budget
-burn. Measured strict (no `--lenient`), bare boot, on 2026-12-06 with the
-command below: 25,519 service calls across 41 distinct services — the same
-set P1 closed with, with `InterruptDone` now the ISR's per-delivery call
-(×761) — busiest `OSEnterCriticalSection` at 31%, gate line 41 reached / 10
-unimplemented / 22 ported / 9 invented / 0 derived. The full record is
-`docs/evidence/2026-12-06-p2-time-delivery.md`; the missing piece is display
-(P3), and `docs/` holds the design and the plan.
+**zero undecoded words** and no fault — and the OS framebuffer is real: the
+firmware's own GDI paints the home UI into the pane `GetActiveLCD` hands out
+(`LCD_MAGIC` at the pane's `+0x100`, pixels at `+0x114`), and the page blits
+exactly that buffer through the additive `BGRA8888` format — the pane check
+pins `window1_bufferstart` straight from the service (`web/verify.mjs`), no
+guessed address anywhere. The timer block at `0x51000000` ticks by executed
+instructions (the display-init path runs first: the firmware arms it at step
+389,045, 120,136 ticks at 10M, deliveries at the 13,040-step cadence, zero
+suppressed), and the P2 event-wait block is gone — the display path unlocked
+the boot past it, and the run now ends inside a bounded fill loop: drawing,
+not stuck. Measured strict (no `--lenient`), bare boot, on 2026-12-06 with the
+command below: 2,146 service calls across 40 distinct services — busiest
+`InterruptDone` at 34% (the timer ISR, which the display path keeps fed),
+`OSCreateThread` reached — gate line 40 reached / 9 unimplemented / 22 ported
+/ 8 invented / **1 derived** (`GetActiveLCD`, from the firmware's own deref
+sequence). The full record is `docs/evidence/2026-12-06-p3-display.md`; the
+next wall is input (P4: `GetEvent` and the scheduler), and `docs/` holds the
+design and the plan.
 
 ```sh
 cargo build --offline --release          # crates + CLI
