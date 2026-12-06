@@ -8,6 +8,7 @@ comes from. Both dump files were produced by the CLI on `firmware/armfir-2025-15
 | `analysis-trace.txt` | `addr word` pairs of the executed path at the `blx r2` wall — the trace the wall panel's "why did pc leave the image" argument was built on |
 | `new_thumb32.txt` | the `thumb32_execute` draft that became the Thumb-2 decoder in `crates/prime-core/src/cpu.rs`. Kept as the record of the encoding decisions, not as code. |
 | `2026-12-06-boot-after-p1.md` | the close-of-P1 boot measurement (2026-12-06, strict 10M-step `--hle-report` run and companions): the scan gone, the new service mix and gate line, the timer-poll wall, and the pre-P1 baseline it moved from |
+| `2026-12-06-p2-time-delivery.md` | the close-of-P2 boot measurement (2026-12-06, strict 10M-step `--hle-report` run and companions): the ticking timer (armed at step 81,808), 760 delivered callbacks at exact step boundaries, the never-resolved event wait as a reported block, the gate-line move to 22 ported / 9 invented, and the pins P2 re-baselined |
 
 Neither dump file is imported by anything. Add a date and the command that
 produced any new dump here rather than in a crate root.

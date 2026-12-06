@@ -227,8 +227,8 @@ RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
 loader before any service call), timer parity over `prime_ticks` /
 `prime_callbacks` / `prime_unmapped_count` / `prime_blocks_*` (the tick count
-is the measured constant for the budget — the firmware arms the timer around
-step 81,840, not at step 0; the delivered-callback count equals the native
+is the measured constant for the budget — the firmware arms the timer at
+step 81,808, not at step 0; the delivered-callback count equals the native
 constant N = 147 at the same 2,000,000-step budget; the timer block is mapped
 device traffic, and the boot's blocked-wait report is readable), RGB565 and
 RGBA blits, the "identical frame
@@ -240,47 +240,57 @@ in `index.html`, every referenced asset existing, and the `?elf=` / `?img=` /
 
 Measured on 2026-12-06, node v26.12.1, rustc 1.100.0, wasm32-unknown-unknown
 release build (the freeze-pinned artifact below; the CLI-side record with the
-commands and the census is `docs/evidence/2026-12-06-boot-after-p1.md`):
+commands and the census is `docs/evidence/2026-12-06-p2-time-delivery.md`):
 
 | measurement | value |
 | --- | --- |
-| `armfir.elf` instruction count | **8,000,000** (verify's 40×200,000-chunk budget), **no fault** — the run ends on the chunk budget, pc `0x30679d0c` |
-| wall detail | none — the last instruction at the budget stop is `ldr r0,[r4,#28]` at `0x30679d08`; the boot is in the OS's event-wait retry, polling the timer block |
-| registers at the budget stop | `sp 0x345fef68`, `lr 0x306925f8`, `cpsr 0x200000d3` |
+| `armfir.elf` instruction count | **8,000,000** (verify's 40×200,000-chunk budget), **no fault** — the run ends on the chunk budget, pc `0x30679cb8` |
+| wall detail | none — the last instruction at the budget stop is `ldr r0,[pc,#648]` at `0x30679cb4`; the boot is in the OS's event-wait retry, now polling a timer that ticks |
+| registers at the budget stop | `sp 0x345fef68`, `lr 0x3068d228`, `cpsr 0x600000d3` |
+| timer (the P2 exports) | **98,977 ticks, 607 callbacks delivered / 0 suppressed** at 8M steps (the firmware arms the timer at step 81,808; one delivery per 13,040-step cycle), **1 blocked wait** — the boot's event, 6,113 timeout waits from step 760,425, never set |
 | undecoded words | 0 on the ELF baseline (5 on the update image) |
-| `armfir.elf` MMIO | 50,890 reads / 3 writes at 8M steps — the timer-block poll (3 distinct addresses: `0x51000008`, `0x5100003c`, `0x51000040`) |
-| `HPPrime_OS.img` | 47 instructions, `pc=0x8136389c`, 5 skipped words, 0 reads / 1 write |
-| throughput | **18.82 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 425.12 ms/boot) |
-| RGB565 320×240 → RGBA blit | **0.584 ms/frame** (~1,700 fps of headroom) |
-| wasm artifact | 193,789 B |
+| `armfir.elf` MMIO | 39,248 reads / 3 writes at 8M steps — the timer-block poll (3 distinct addresses: `0x51000008`, `0x5100003c`, `0x51000040`), all **mapped device traffic now: 0 unmapped addresses** |
+| `HPPrime_OS.img` | 47 instructions, `pc=0x8136389c`, 5 skipped words, 0 reads / 1 write, 1 unmapped address (`0xfc07e060`, the loader's device write), 0 timer traffic |
+| throughput | **18.89 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 423.56 ms/boot) |
+| RGB565 320×240 → RGBA blit | **0.535 ms/frame** (~1,870 fps of headroom) |
+| wasm artifact | 202,372 B |
 
 ### Freeze pin
 
-`web/prime_wasm.wasm` is the build of the current tree (feed, workspace VFS,
-find/file services, census exports included), wasm sha256
-`bbe0860fa2ccefa948b164af288e27c4e4cd289982971e8128adf9c75d233193`
-(193,789 B). This is the deliberate post-P1 re-baseline the design's §6
-allows: the previous pins — `33381e0e…` (171,881 B, P0's census exports, the
-tree that first ran the full 4M budget) and, before it, `077e615e…` (the
-declared-frozen `cpu.rs` `67582eb2…` that stopped after 35,654 instructions at
-the `blx r2` wall) — are superseded, because the boots they froze no longer
-happen.
+`web/prime_wasm.wasm` is the build of the current tree (the timer block,
+callback delivery, the blocked-wait report and the timer parity exports
+included), wasm sha256
+`78a240cde51ca71e749b5202b8c0205d67c8317330b22ea9a7652d7d081b7449`
+(202,372 B). This is the deliberate post-P2 re-baseline the design's §6
+allows: the previous pins — `bbe0860f…` (193,789 B, the post-P1 re-baseline:
+feed, workspace VFS, find/file services, census exports), `33381e0e…`
+(171,881 B, P0's census exports, the tree that first ran the full 4M budget)
+and, before it, `077e615e…` (the declared-frozen `cpu.rs` `67582eb2…` that
+stopped after 35,654 instructions at the `blx r2` wall) — are superseded,
+because the boots they froze no longer happen.
 
 The new artifact reproduces the native CLI on the ELF target exactly,
-including the P1 close measurement: `node web/verify.mjs
+including the P2 close measurement: `node web/verify.mjs
 --steps=1000000 --chunks=10` (2026-12-06) runs the same 10,000,000
-instructions with no fault at the same pc `0x307ffabc`, the same 64,926 MMIO
-reads / 3 writes, and the same 41-row service census as
-`prime-run --steps 10000000 --hle-report`. `node verify.mjs` is 35/35 on both
-containers and `node page-check.mjs` passes against this artifact.
+instructions with no fault at the same pc `0x306116a4`, the same 50,047 MMIO
+reads / 3 writes, the same 41-row service census, and the same timer facts
+(123,977 ticks, 760 delivered callbacks, 1 blocked wait) as
+`prime-run --steps 10000000 --hle-report` — the full record is
+`docs/evidence/2026-12-06-p2-time-delivery.md`. The cross-parity check pins
+the spec's "ticks and deliveries land on the same step in native and wasm": a
+fresh wasm boot run to exactly 2,000,000 steps delivers **147 callbacks**, the
+number `tests/callback.rs::native_delivery_count_at_two_million` pins in
+native. `node verify.mjs` is 35/35 on both containers and
+`node page-check.mjs` passes against this artifact (all four variants:
+default, `--fb`, `--fw=img`, `--fw=img --fb`).
 
 One caveat stays: `prime-core` is being extended in parallel, so the
 instruction count moves between builds; what is stable is that the wasm
 reproduces the native CLI **exactly** at each measurement (same count, same
-skipped words, same MMIO totals). The old "a short run cannot measure
-steady-state throughput" caveat is resolved by the re-baseline itself — the
-measured table's throughput row is now counted over 8,000,000-instruction
-boots.
+skipped words, same MMIO and timer totals). The old "a short run cannot
+measure steady-state throughput" caveat is resolved by the re-baseline itself
+— the measured table's throughput row is now counted over
+8,000,000-instruction boots.
 
 The instruction count, pc, MMIO totals and census match the native CLI:
 
@@ -317,10 +327,13 @@ The full contract lives in `crates/prime-wasm/src/lib.rs`.
 - The firmware runs to its step budget with no fault, but it never reaches LCD
   init (`GetActiveLCD` is unimplemented — P3), so no framebuffer is ever
   written and the page keeps drawing the status panel. The peripheral map is
-  no longer empty: after P1 the boot polls PrimeShim's timer block
-  (`0x51000008`, `0x5100003c`, `0x51000040`) waiting on a clock that never
-  ticks (P2), and the page lists every touch by address and accessing pc.
-- No interrupt controller, timer, or keypad controller model; the page labels
-  those gaps instead of papering over them.
+  no longer empty: the timer block (`0x51000008`, `0x5100003c`,
+  `0x51000040`) ticks and delivers the firmware's deadline ISR (P2), but the
+  boot still ends in its event-wait retry — a wait the run report now carries
+  as a blocked wait — and the page lists every device touch by address and
+  accessing pc.
+- No interrupt controller or keypad controller model; the timer is the one
+  live peripheral, its callback delivered as an ordinary call (spec §8.4).
+  The page labels the remaining gaps instead of papering over them.
 - `HPPrime_OS.img` does not execute past its loader yet; `armfir.elf` is the
   target that runs.

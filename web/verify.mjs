@@ -169,7 +169,7 @@ async function main() {
   // same timer facts the CLI reports. All values here are from the run above
   // (the default-budget run) — the ticks number is the measured deterministic
   // constant for that budget, not steps/80: the firmware arms the timer at its
-  // own bring-up step (~81,840), so the count is exact and reproducible.
+  // own bring-up step (81,808), so the count is exact and reproducible.
   say('');
   const elfTarget = fwKey === 'elf';
   const timerTicks = Number(machine.ex.prime_ticks());
@@ -178,10 +178,18 @@ async function main() {
   const unmappedCount = Number(machine.ex.prime_unmapped_count());
   const blocksCount = Number(machine.ex.prime_blocks_count());
   say(`timer       : ${timerTicks.toLocaleString()} ticks, ${timerDelivered} delivered / ${timerSuppressed} suppressed, ${unmappedCount} unmapped address(es), ${blocksCount} block(s)`);
+  // The tick count is pinned through the measured arm step: the firmware's
+  // TCON start write arms the timer at step 81,808 (its own bring-up, not
+  // step 0), so from there on ticks = (instructions - 81,808) / 80 — never
+  // steps / 80. Measured at every probed budget: 162 at 94,847, 163 at
+  // 94,848 (the first cycle completes mid-step, delivered at the 94,849
+  // boundary), 23,977 at 2M, 48,977 at 4M, 98,977 at 8M (verify's default),
+  // 123,977 at 10M.
+  const expectedTicks = Math.max(0, Math.floor((run.instructions - 81_808) / 80));
   check('timer ticks advance with steps',
-    elfTarget ? timerTicks === 98_977 : timerTicks === 0,
+    elfTarget ? timerTicks === expectedTicks : timerTicks === 0,
     elfTarget
-      ? `${timerTicks.toLocaleString()} ticks after the ${run.instructions.toLocaleString()}-instruction budget — the firmware arms the timer around step 81,840, so this is the measured constant, not steps ÷ 80`
+      ? `${timerTicks.toLocaleString()} ticks after the ${run.instructions.toLocaleString()}-instruction budget — the firmware arms the timer at step 81,808, so this is the measured constant (not steps ÷ 80)`
       : `${timerTicks} — the update image faults in its loader before timer bring-up`);
   check('the timer block is mapped, not unmapped',
     elfTarget ? unmappedCount === 0 : unmappedCount === 1,
@@ -197,11 +205,15 @@ async function main() {
   };
   check('blocked-wait report is exposed',
     elfTarget
-      ? blocksCount === 1 && blockRow.object !== 0 && blockRow.kind === 0
-        && blockRow.firstStep === 760_425 && blockRow.waiterPc !== 0 && blockRow.waits > 0
+      ? (run.instructions < 760_425
+          ? blocksCount === 0
+          : blocksCount === 1 && blockRow.object === 0x341c_20f0 && blockRow.kind === 0
+            && blockRow.firstStep === 760_425 && blockRow.waiterPc === 0x307f_bd5c && blockRow.waits > 0)
       : blocksCount === 0,
     elfTarget
-      ? `${blocksCount} block(s): kind ${blockRow.kind} (event) object ${hex32(blockRow.object)}, ${blockRow.waits} wait(s) from step ${blockRow.firstStep.toLocaleString()} (waiter pc ${hex32(blockRow.waiterPc)})`
+      ? blocksCount === 0
+        ? `${blocksCount} block(s) — the boot has not reached the wait loop yet (the first wait is at step 760,425)`
+        : `${blocksCount} block(s): kind ${blockRow.kind} (event) object ${hex32(blockRow.object)}, ${blockRow.waits} wait(s) from step ${blockRow.firstStep.toLocaleString()} (waiter pc ${hex32(blockRow.waiterPc)}) — the wait count grows with the budget, the rest is pinned`
       : `${blocksCount} block(s) — the loader faults before any wait`);
 
   // Cross-parity with the native CLI — the spec's "ticks and deliveries land
