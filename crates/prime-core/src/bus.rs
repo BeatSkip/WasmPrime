@@ -1,6 +1,6 @@
 //! Memory bus for the HP Prime G2 SoC model.
 //!
-//! Three regions are modelled:
+//! Four regions are modelled:
 //!
 //! * **DDR** at [`Bus::base`] — the loaded firmware image plus the RAM behind it.
 //! * **Low registers** at `0x0000_0000` — a 64 KiB read/write register file.
@@ -10,6 +10,13 @@
 //!   it is modelled as words that **read back what was written** and carry
 //!   per-slot provenance (reads, writes, last reader/writer pc, and whether the
 //!   slot was ever written at all).
+//! * **Timer block** at `0x5100_0000` — the deterministic S3C2416 timer4
+//!   register block ([`Bus::timer`]): every read and write of the `0x44`-byte
+//!   range routes to it (a 32-bit read of `+0x40` is synthesized as the live
+//!   counter; all other widths are the block's verbatim storage).  Its
+//!   traffic is still counted and logged by `note_mmio` like any other
+//!   device — but it is a *mapped* device, so [`Bus::unmapped`] no longer
+//!   lists it.
 //! * **MMIO** — every other address. Reads return 0, writes are swallowed, and
 //!   the first touch of each address is recorded so the peripheral map the
 //!   firmware expects can be discovered instead of guessed.
@@ -18,6 +25,7 @@
 //! (`recent` access ring, `last_write` table) is behind [`Bus::trace`] so the
 //! hot loop keeps its speed unless a diagnosis is being made.
 
+use crate::timer::{self, TimerBlock};
 use std::collections::BTreeMap;
 
 /// Highest number of distinct MMIO addresses whose first touch is retained.
@@ -120,6 +128,9 @@ pub struct Bus {
     pub ram: Vec<u8>,
     /// Low-address register file (`0x0..0x1_0000`), one slot per aligned word.
     pub low: Vec<LowSlot>,
+    /// The timer4 register block at `0x5100_0000` (a mapped device; see the
+    /// module docs).
+    pub timer: TimerBlock,
     /// addr -> (reads, writes); every address is word-aligned.
     pub mmio: BTreeMap<u32, (u32, u32)>,
     pub first_touch: Vec<FirstTouch>,
@@ -163,6 +174,7 @@ impl Bus {
             base,
             ram,
             low: vec![LowSlot::default(); LOW_SLOTS],
+            timer: TimerBlock::new(),
             mmio: BTreeMap::new(),
             first_touch: Vec::new(),
             mmio_reads: 0,
@@ -190,6 +202,23 @@ impl Bus {
         let end = delta.checked_add(size as usize)?;
         if end <= self.ram.len() {
             Some(delta)
+        } else {
+            None
+        }
+    }
+
+    /// Offset into the timer block when `[addr, addr+size)` lies fully inside
+    /// `timer::BASE..BASE+timer::SIZE` — the one mapped device.
+    ///
+    /// An access that straddles the block's end stays on the MMIO
+    /// fallthrough (the block is exactly `0x44` bytes,
+    /// `refs/primeshim/src/timer.c:255`): reads there return 0 and writes
+    /// are swallowed, as for any other unmapped address.
+    #[inline]
+    fn timer_offset(&self, addr: u32, size: u8) -> Option<u32> {
+        let off = addr.wrapping_sub(timer::BASE);
+        if off < timer::SIZE && off + size as u32 <= timer::SIZE {
+            Some(off)
         } else {
             None
         }
@@ -299,6 +328,9 @@ impl Bus {
             (self.low_read(addr, 1), Region::Low)
         } else if let Some(i) = self.ram_index(addr, 1) {
             (self.ram[i] as u32, Region::Ram)
+        } else if let Some(off) = self.timer_offset(addr, 1) {
+            self.note_mmio(addr & !3, false, 1, 0);
+            (self.timer.read8(off) as u32, Region::Mmio)
         } else {
             self.note_mmio(addr & !3, false, 1, 0);
             (0, Region::Mmio)
@@ -312,6 +344,9 @@ impl Bus {
             (self.low_read(addr, 2), Region::Low)
         } else if let Some(i) = self.ram_index(addr, 2) {
             (u16::from_le_bytes([self.ram[i], self.ram[i + 1]]) as u32, Region::Ram)
+        } else if let Some(off) = self.timer_offset(addr, 2) {
+            self.note_mmio(addr & !3, false, 2, 0);
+            (self.timer.read16(off) as u32, Region::Mmio)
         } else {
             self.note_mmio(addr & !3, false, 2, 0);
             (0, Region::Mmio)
@@ -328,6 +363,9 @@ impl Bus {
                 u32::from_le_bytes([self.ram[i], self.ram[i + 1], self.ram[i + 2], self.ram[i + 3]]),
                 Region::Ram,
             )
+        } else if let Some(off) = self.timer_offset(addr, 4) {
+            self.note_mmio(addr & !3, false, 4, 0);
+            (self.timer.read32(off), Region::Mmio)
         } else {
             self.note_mmio(addr & !3, false, 4, 0);
             (0, Region::Mmio)
@@ -343,6 +381,10 @@ impl Bus {
         } else if let Some(i) = self.ram_index(addr, 1) {
             self.ram[i] = value as u8;
             Region::Ram
+        } else if let Some(off) = self.timer_offset(addr, 1) {
+            self.note_mmio(addr & !3, true, 1, value);
+            self.timer.write8(off, value as u8);
+            Region::Mmio
         } else {
             self.note_mmio(addr & !3, true, 1, value);
             Region::Mmio
@@ -358,6 +400,10 @@ impl Bus {
             self.ram[i] = value as u8;
             self.ram[i + 1] = (value >> 8) as u8;
             Region::Ram
+        } else if let Some(off) = self.timer_offset(addr, 2) {
+            self.note_mmio(addr & !3, true, 2, value);
+            self.timer.write16(off, value as u16);
+            Region::Mmio
         } else {
             self.note_mmio(addr & !3, true, 2, value);
             Region::Mmio
@@ -372,6 +418,10 @@ impl Bus {
         } else if let Some(i) = self.ram_index(addr, 4) {
             self.ram[i..i + 4].copy_from_slice(&value.to_le_bytes());
             Region::Ram
+        } else if let Some(off) = self.timer_offset(addr, 4) {
+            self.note_mmio(addr & !3, true, 4, value);
+            self.timer.write32(off, value);
+            Region::Mmio
         } else {
             self.note_mmio(addr & !3, true, 4, value);
             Region::Mmio
@@ -392,9 +442,18 @@ impl Bus {
         out
     }
 
-    /// Addresses that are still unmapped (all MMIO), ascending.
+    /// Addresses that are still unmapped, ascending.
+    ///
+    /// The timer block (`timer::BASE..+timer::SIZE`) is a mapped device: its
+    /// traffic is still counted and logged by `note_mmio` (counters, the
+    /// per-address map, `device_writes`, `first_touch`), but it is not
+    /// "unmapped" any more, so it no longer appears here.
     pub fn unmapped(&self) -> Vec<u32> {
-        self.mmio.keys().copied().collect()
+        self.mmio
+            .keys()
+            .copied()
+            .filter(|a| !(timer::BASE..timer::BASE + timer::SIZE).contains(a))
+            .collect()
     }
 
     /// Value written to `addr`, with the pc that wrote it.

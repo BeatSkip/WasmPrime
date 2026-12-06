@@ -164,6 +164,78 @@ async function main() {
   check('wall instruction is identifiable', wallIns !== null && wallIns.pc === (machine.describeTail(Math.max(0, machine.ex.prime_tail_len() - 1)).pc >>> 0),
     wallIns ? wallIns.text : 'none');
 
+  // ---------------------------------------------------------------- timer (P2)
+  // The timer block at 0x51000000 is a mapped device now, so the page reads the
+  // same timer facts the CLI reports. All values here are from the run above
+  // (the default-budget run) — the ticks number is the measured deterministic
+  // constant for that budget, not steps/80: the firmware arms the timer at its
+  // own bring-up step (81,808), so the count is exact and reproducible.
+  say('');
+  const elfTarget = fwKey === 'elf';
+  const timerTicks = Number(machine.ex.prime_ticks());
+  const timerDelivered = Number(machine.ex.prime_callbacks());
+  const timerSuppressed = Number(machine.ex.prime_callbacks_suppressed());
+  const unmappedCount = Number(machine.ex.prime_unmapped_count());
+  const blocksCount = Number(machine.ex.prime_blocks_count());
+  say(`timer       : ${timerTicks.toLocaleString()} ticks, ${timerDelivered} delivered / ${timerSuppressed} suppressed, ${unmappedCount} unmapped address(es), ${blocksCount} block(s)`);
+  // The tick count is pinned through the measured arm step: the firmware's
+  // TCON start write arms the timer at step 81,808 (its own bring-up, not
+  // step 0), so from there on ticks = (instructions - 81,808) / 80 — never
+  // steps / 80. Measured at every probed budget: 162 at 94,847, 163 at
+  // 94,848 (the first cycle completes mid-step, delivered at the 94,849
+  // boundary), 23,977 at 2M, 48,977 at 4M, 98,977 at 8M (verify's default),
+  // 123,977 at 10M.
+  const expectedTicks = Math.max(0, Math.floor((run.instructions - 81_808) / 80));
+  check('timer ticks advance with steps',
+    elfTarget ? timerTicks === expectedTicks : timerTicks === 0,
+    elfTarget
+      ? `${timerTicks.toLocaleString()} ticks after the ${run.instructions.toLocaleString()}-instruction budget — the firmware arms the timer at step 81,808, so this is the measured constant (not steps ÷ 80)`
+      : `${timerTicks} — the update image faults in its loader before timer bring-up`);
+  check('the timer block is mapped, not unmapped',
+    elfTarget ? unmappedCount === 0 : unmappedCount === 1,
+    elfTarget
+      ? `${unmappedCount} unmapped address(es) remain — 0x51000000..0x51000043 is mapped device traffic, no longer "unmapped"`
+      : `${unmappedCount} unmapped address(es) — the loader's one device write 0xfc07e060, outside the timer block (the loader faults before any timer traffic)`);
+  const blockRow = {
+    object: Number(machine.ex.prime_blocks_object(0)),
+    kind: Number(machine.ex.prime_blocks_kind(0)),
+    firstStep: Number(machine.ex.prime_blocks_first_step(0)),
+    waiterPc: Number(machine.ex.prime_blocks_waiter_pc(0)),
+    waits: Number(machine.ex.prime_blocks_waits(0)),
+  };
+  check('blocked-wait report is exposed',
+    elfTarget
+      ? (run.instructions < 760_425
+          ? blocksCount === 0
+          : blocksCount === 1 && blockRow.object === 0x341c_20f0 && blockRow.kind === 0
+            && blockRow.firstStep === 760_425 && blockRow.waiterPc === 0x307f_bd5c && blockRow.waits > 0)
+      : blocksCount === 0,
+    elfTarget
+      ? blocksCount === 0
+        ? `${blocksCount} block(s) — the boot has not reached the wait loop yet (the first wait is at step 760,425)`
+        : `${blocksCount} block(s): kind ${blockRow.kind} (event) object ${hex32(blockRow.object)}, ${blockRow.waits} wait(s) from step ${blockRow.firstStep.toLocaleString()} (waiter pc ${hex32(blockRow.waiterPc)}) — the wait count grows with the budget, the rest is pinned`
+      : `${blocksCount} block(s) — the loader faults before any wait`);
+
+  // Cross-parity with the native CLI — the spec's "ticks and deliveries land
+  // on the same step in native and wasm": the native run pins N = 147
+  // delivered callbacks at exactly 2,000,000 steps
+  // (crates/prime-core/tests/callback.rs::native_delivery_count_at_two_million),
+  // so a fresh wasm boot run to the same budget must deliver the same
+  // integer on the same steps.
+  machine.loadImage(fw.bytes, firmwareName);
+  machine.setLenient(true);
+  const parity = machine.runUntilStop({ chunk: 200_000, maxChunks: 10 });
+  const parityCallbacks = Number(machine.ex.prime_callbacks());
+  const parityTicks = Number(machine.ex.prime_ticks());
+  const paritySuppressed = Number(machine.ex.prime_callbacks_suppressed());
+  check('timer callbacks land on the same steps as native',
+    elfTarget
+      ? parity.instructions === 2_000_000 && parityCallbacks === 147
+      : parityCallbacks === 0,
+    elfTarget
+      ? `${parityCallbacks} delivered over ${parity.instructions.toLocaleString()} instructions — the native constant N=147 at the same budget (${parityTicks.toLocaleString()} ticks, ${paritySuppressed} suppressed)`
+      : `${parityCallbacks} — the loader faults at ${parity.instructions} instructions, before the timer exists`);
+
   // A 1.4k-instruction run is all warm-up, so measure sustained interpreter
   // throughput over repeated boots, timing only prime_run (load is untimed).
   const boots = Number(args.get('boots') || 25);

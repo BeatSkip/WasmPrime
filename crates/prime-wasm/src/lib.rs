@@ -31,6 +31,16 @@
 //! counts, exposed to the page the same way `prime_mmio_*` exposes the
 //! peripheral map.
 //!
+//! Timer & delivery (`prime_ticks/callbacks/callbacks_suppressed`,
+//! `prime_unmapped_count`, `prime_blocks_*`): the deterministic timer's
+//! accounting — ticks elapsed, callbacks delivered and suppressed at exact
+//! step boundaries, the unmapped residue (the timer block itself is mapped
+//! device traffic), and the blocked-wait report, one row each through the
+//! `prime_blocks_*` accessors. The block rows are rebuilt after each
+//! `prime_run` beside the census; the counters are live machine state. The
+//! boot runs at `TimerBlock::new()`'s default ratio (80 steps per tick) —
+//! no page knob (spec §8.4 keeps the page's "wall clock" panel host-side).
+//!
 //! Lenient mode (`prime_set_lenient`): mirrors the CLI `--lenient` switch. The
 //! core skips a Thumb-2 word it cannot decode yet, records it, and keeps
 //! going; `prime_skipped_count/pc/op` expose that log so the page can report
@@ -101,6 +111,10 @@ struct State {
     /// Service census rows served by the `prime_hle_*` exports, rebuilt after
     /// each `prime_run` (the `prime_mmio_*` pattern: build once, index by row).
     hle: Vec<prime_core::svc::CensusRow>,
+    /// Blocked-wait rows served by the `prime_blocks_*` exports, rebuilt
+    /// after each `prime_run` beside the census (the same build-once,
+    /// index-by-row pattern).
+    blocks: Vec<prime_core::svc::WaitStat>,
 }
 
 impl State {
@@ -122,6 +136,7 @@ impl State {
             scan_changed_bytes: 0,
             candidates: Vec::new(),
             hle: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 }
@@ -217,7 +232,7 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
     }
     let image = unsafe { slice::from_raw_parts(ptr, len) };
     match Soc::boot(image) {
-        Ok(soc) => {
+        Ok(mut soc) => {
             let kind = if is_elf(image) { KIND_ELF } else { KIND_IMG };
             let image_base = soc.image.load_base;
             let entry = soc.cpu.r[15];
@@ -234,7 +249,17 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
             st.scan_changed_blocks = 0;
             st.scan_changed_bytes = 0;
             st.hle.clear();
+            st.blocks.clear();
             st.keys = [0u8; 8];
+            // The wasm boot runs at the core's default tick ratio (80 steps
+            // per tick): the page exposes no ratio knob (YAGNI, spec §8.4),
+            // and applying the default explicitly keeps a future
+            // `TimerBlock::new()` change from silently re-clocking the page's
+            // timer.
+            soc.cpu
+                .bus
+                .timer
+                .set_steps_per_tick(prime_core::timer::DEFAULT_STEPS_PER_TICK);
             unsafe {
                 SOC = Some(soc);
             }
@@ -289,10 +314,13 @@ pub extern "C" fn prime_run(max_steps: u32) -> i32 {
         },
         None => 2,
     };
-    // Rebuild the census the prime_hle_* exports serve: the machine just ran,
-    // so its service layer knows what the firmware reached.
+    // Rebuild the census the prime_hle_* exports serve and the blocked-wait
+    // report the prime_blocks_* exports serve: the machine just ran, so its
+    // service layer knows what the firmware reached and what it waits on.
     if result != 2 {
-        state().hle = prime_core::svc::census();
+        let st = state();
+        st.hle = prime_core::svc::census();
+        st.blocks = prime_core::svc::wait_blocks();
     }
     result
 }
@@ -511,6 +539,108 @@ pub extern "C" fn prime_first_mmio_addr() -> u32 {
         Some(soc) => soc.cpu.bus.first_touch.first().map(|t| t.addr).unwrap_or(0),
         None => 0,
     }
+}
+
+// ---------------------------------------------------------------- timer & delivery
+
+/// Timer ticks elapsed since boot: one per `steps_per_tick` executed
+/// instructions, counted by the timer block itself (spec §8.4). The firmware
+/// arms the timer at its own bring-up step, so the count is a deterministic
+/// function of the executed instructions, never `instructions / ratio`.
+#[no_mangle]
+pub extern "C" fn prime_ticks() -> u64 {
+    match machine() {
+        Some(soc) => soc.cpu.bus.timer.ticks(),
+        None => 0,
+    }
+}
+
+/// Timer callbacks delivered at exact step boundaries, cumulative since boot
+/// (the reference's ordinary-call contract,
+/// `refs/primeshim/src/timer.c:53-56`).
+#[no_mangle]
+pub extern "C" fn prime_callbacks() -> u64 {
+    match machine() {
+        Some(soc) => soc.callback_delivered,
+        None => 0,
+    }
+}
+
+/// Timer callbacks suppressed by the firmware's mask state (the irq disabled
+/// or a critical section held) and *reported*, never silently dropped — the
+/// deliberate divergence from the reference the spec §8.4 pins.
+#[no_mangle]
+pub extern "C" fn prime_callbacks_suppressed() -> u64 {
+    match machine() {
+        Some(soc) => soc.callback_suppressed,
+        None => 0,
+    }
+}
+
+/// Distinct addresses still unmapped. The timer block
+/// `0x5100_0000..0x5100_0044` is mapped device traffic, so it no longer
+/// counts here — what remains is genuinely unmapped MMIO.
+#[no_mangle]
+pub extern "C" fn prime_unmapped_count() -> u32 {
+    match machine() {
+        Some(soc) => soc.cpu.bus.unmapped().len() as u32,
+        None => 0,
+    }
+}
+
+/// Blocked-wait kind code: 0 event, 1 semaphore, 2 anything else the service
+/// layer might name (ABI-stable, the `hle_state_code` pattern).
+fn block_kind_code(kind: &str) -> u32 {
+    match kind {
+        "event" => 0,
+        "semaphore" => 1,
+        _ => 2,
+    }
+}
+
+/// Rows in the blocked-wait report (rebuilt after each `prime_run`, cleared
+/// by `prime_load`): objects the firmware waited on whose timeout path fired
+/// with no matching set/release — the serial core's honest report of a wait
+/// it cannot satisfy (spec §8.4).
+#[no_mangle]
+pub extern "C" fn prime_blocks_count() -> u32 {
+    state().blocks.len() as u32
+}
+
+/// Guest object of block row `i` (0 when out of range).
+#[no_mangle]
+pub extern "C" fn prime_blocks_object(i: u32) -> u32 {
+    state().blocks.get(i as usize).map(|b| b.object).unwrap_or(0)
+}
+
+/// Kind of block row `i`: 0 event, 1 semaphore, 2 other, 3 when the row does
+/// not exist (the `prime_hle_state` out-of-range precedent).
+#[no_mangle]
+pub extern "C" fn prime_blocks_kind(i: u32) -> u32 {
+    state()
+        .blocks
+        .get(i as usize)
+        .map(|b| block_kind_code(b.kind))
+        .unwrap_or(3)
+}
+
+/// Executed-instruction count at block row `i`'s first wait (0 when out of
+/// range).
+#[no_mangle]
+pub extern "C" fn prime_blocks_first_step(i: u32) -> u64 {
+    state().blocks.get(i as usize).map(|b| b.first_step).unwrap_or(0)
+}
+
+/// Call-site pc of block row `i`'s first wait (0 when out of range).
+#[no_mangle]
+pub extern "C" fn prime_blocks_waiter_pc(i: u32) -> u32 {
+    state().blocks.get(i as usize).map(|b| b.waiter_pc).unwrap_or(0)
+}
+
+/// Timeout-path waits recorded on block row `i` (0 when out of range).
+#[no_mangle]
+pub extern "C" fn prime_blocks_waits(i: u32) -> u64 {
+    state().blocks.get(i as usize).map(|b| b.waits).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- service census

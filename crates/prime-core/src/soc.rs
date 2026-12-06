@@ -53,6 +53,18 @@ const ARM_SVC: u32 = 0x0f00_0000;
 /// Number of stack-pointer changes retained by [`Soc::sp_watch`].
 pub const SP_WATCH_LEN: usize = 64;
 
+/// The machine context saved when a timer callback is delivered: the
+/// ordinary-call contract (spec §8.4) restores the *whole* interrupted
+/// machine on return — registers and cpsr, flags and instruction set alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackFrame {
+    /// `r0..r15` at the interrupted step boundary (`r15` = the interrupted
+    /// pc, `r13` = the interrupted sp; the callback runs on the same stack).
+    pub r: [u32; 16],
+    /// `cpsr` at the boundary.
+    pub cpsr: u32,
+}
+
 /// One instruction that changed `r13`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpEvent {
@@ -239,6 +251,26 @@ pub struct RunReport {
     pub svc_by_id: Vec<(u32, u64)>,
     /// (pc, service number) of the most recent `svc`.
     pub svc_last: Option<(u32, u32)>,
+    /// Timer ticks elapsed by the run's executed instructions (the timer
+    /// block's own accounting; see `prime_core::timer`).
+    pub ticks: u64,
+    /// Completed timer cycles whose callback is still due (a cycle
+    /// completing inside a delivered handler stays pending until it
+    /// returns).
+    pub timer_pending: u32,
+    /// Timer callbacks delivered at step boundaries, cumulative over the
+    /// machine's life (spec §8.4's ordinary-call contract).
+    pub callbacks: u64,
+    /// Timer callbacks suppressed by the firmware's mask state and reported,
+    /// never silently dropped (spec §8.4's deliberate divergence).
+    pub callbacks_suppressed: u64,
+    /// The first suppressed step (executed-instruction count at the
+    /// boundary), when at least one callback was suppressed.
+    pub callback_first_suppressed: Option<u64>,
+    /// The boot's blocked waits — objects waited on (timeout path) that
+    /// nothing ever set or released — snapshotted from the service layer's
+    /// live state at report time (spec §8.4).
+    pub blocks: Vec<crate::svc::WaitStat>,
 }
 
 pub struct Soc {
@@ -289,6 +321,28 @@ pub struct Soc {
     pub svc_by_id: BTreeMap<u32, u64>,
     /// (pc, service number) of the most recent `svc`.
     pub svc_last: Option<(u32, u32)>,
+    /// Completed timer cycles awaiting callback delivery. `Soc::step` advances
+    /// the bus's timer block once per executed instruction and counts every
+    /// completed cycle here; the delivery itself consumes them one per step
+    /// boundary.
+    pub timer_pending: u32,
+
+    // ---- timer callback delivery (Task 3; spec §8.4) ------------------------
+    /// Timer callbacks delivered as ordinary calls at step boundaries.
+    pub callback_delivered: u64,
+    /// Timer callbacks suppressed by the firmware's mask state and
+    /// **reported** here — never silently dropped (spec §8.4's deliberate
+    /// divergence: the reference has no per-irq mask at all,
+    /// `refs/primeshim/src/timer.c:53-56`).
+    pub callback_suppressed: u64,
+    /// The executed-instruction count at the boundary that suppressed the
+    /// first callback, if any (the step that would have delivered it).
+    pub callback_first_suppressed: Option<u64>,
+    /// Saved contexts of delivered-but-not-returned callbacks. Delivery
+    /// never re-enters an active callback: a cycle completing while a frame
+    /// is stacked keeps its pending slot until the handler returns, so every
+    /// completed cycle delivers exactly once.
+    pub callback_frames: Vec<CallbackFrame>,
 }
 
 /// Banked-register slot for a mode (`Cpu` keeps the same order).
@@ -407,6 +461,11 @@ impl Soc {
             svc_calls: 0,
             svc_by_id: BTreeMap::new(),
             svc_last: None,
+            timer_pending: 0,
+            callback_delivered: 0,
+            callback_suppressed: 0,
+            callback_first_suppressed: None,
+            callback_frames: Vec::new(),
         };
         soc.install_init_frame();
         soc
@@ -511,10 +570,75 @@ impl Soc {
         }
     }
 
+    // ---- timer callback delivery -------------------------------------------
+
+    /// The timer-callback boundary at `step()` entry, before any fetch
+    /// (spec §8.4; Task 3).
+    ///
+    /// * A step whose entry pc is [`timer::TIMER_CALLBACK_RETURN`] has just
+    ///   returned from the handler: pop the frame, restore `r[0..16]` and
+    ///   `cpsr`, and let this step execute the interrupted instruction.
+    /// * Otherwise, one due cycle ([`Soc::timer_pending`]) is consumed: with
+    ///   no frame stacked (no re-entrancy) and the firmware's mask open, the
+    ///   callback is **delivered** — the whole machine is saved, `r14` takes
+    ///   the sentinel and pc the remembered handler, and this step executes
+    ///   the handler's first instruction. Delivery and return cost no
+    ///   instruction of their own.
+    /// * A due cycle with the mask closed (or with a frame already stacked —
+    ///   cycles completing inside a handler wait for its return) is
+    ///   **suppressed and reported** here, never silently dropped. The mask
+    ///   is the firmware's own state (Task 4): the irq disabled
+    ///   (`svc::timer_enabled`) **or** a critical section held
+    ///   (`svc::critical_depth`) — the deliberate, documented divergence
+    ///   from the reference, whose only gate is `g_irq_enabled` and which
+    ///   fires inside critical sections
+    ///   (`refs/primeshim/src/timer.c:28,53-56`).
+    fn timer_callback_boundary(&mut self) {
+        if self.cpu.r[15] == crate::timer::TIMER_CALLBACK_RETURN {
+            if let Some(frame) = self.callback_frames.pop() {
+                self.cpu.r = frame.r;
+                self.cpu.cpsr = frame.cpsr;
+            }
+            return;
+        }
+        if self.timer_pending == 0 || !self.callback_frames.is_empty() {
+            return;
+        }
+        self.timer_pending -= 1;
+        if crate::svc::timer_enabled() && crate::svc::critical_depth() == 0 {
+            if let Some(handler) = crate::svc::timer_handler() {
+                self.callback_frames.push(CallbackFrame { r: self.cpu.r, cpsr: self.cpu.cpsr });
+                self.cpu.r[14] = crate::timer::TIMER_CALLBACK_RETURN;
+                // The handler address interworks like a call through a
+                // function pointer: bit 0 selects the instruction set, so an
+                // ARM handler is entered in ARM state whatever the
+                // interrupted flow was running.
+                if handler & 1 != 0 {
+                    self.cpu.cpsr |= 1 << 5;
+                    self.cpu.r[15] = handler & !1;
+                } else {
+                    self.cpu.cpsr &= !(1u32 << 5);
+                    self.cpu.r[15] = handler & !1;
+                }
+                self.callback_delivered += 1;
+                return;
+            }
+        }
+        self.callback_suppressed += 1;
+        if self.callback_first_suppressed.is_none() {
+            self.callback_first_suppressed = Some(self.cpu.instructions);
+        }
+    }
+
     // ---- stepping -----------------------------------------------------------
 
-    /// Execute one instruction, modelling the BESTA syscall-gate return.
+    /// Execute one instruction, modelling the BESTA syscall-gate return and
+    /// delivering the timer callback at the exact step boundary.
     pub fn step(&mut self) -> Result<(), Fault> {
+        // Before anything is fetched: return from a delivered callback, or
+        // deliver/suppress one due cycle. The delivered handler's
+        // instructions are ordinary steps from here on.
+        self.timer_callback_boundary();
         let pc = self.cpu.r[15] & if self.cpu.thumb() { !1 } else { !3 };
         let gate = self.besta_gates && self.is_gate_svc(pc);
         let svc = self.svc_number_at(pc);
@@ -530,6 +654,14 @@ impl Soc {
                 self.svc_calls += 1;
                 *self.svc_by_id.entry(id).or_insert(0) += 1;
                 self.svc_last = Some((pc, id));
+            }
+            // Time advances exactly once per executed instruction — the only
+            // place it does (the deterministic timer block owns the rest).
+            // A completed cycle is a due callback;
+            // `timer_callback_boundary` delivers or suppresses it at the
+            // next step entry.
+            if self.cpu.bus.timer.on_step() {
+                self.timer_pending += 1;
             }
             self.after_step(pc, sp_before, mode_before, exception_before);
         }
@@ -725,6 +857,12 @@ impl Soc {
                 v
             },
             svc_last: self.svc_last,
+            ticks: self.cpu.bus.timer.ticks(),
+            timer_pending: self.timer_pending,
+            callbacks: self.callback_delivered,
+            callbacks_suppressed: self.callback_suppressed,
+            callback_first_suppressed: self.callback_first_suppressed,
+            blocks: crate::svc::wait_blocks(),
         }
     }
 }
