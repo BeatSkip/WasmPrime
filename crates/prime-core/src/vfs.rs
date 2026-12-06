@@ -178,13 +178,17 @@ impl Vfs {
         self.files.get(&key).cloned()
     }
 
-    /// Enumerate one directory: entries whose name matches the DOS `pattern`
-    /// (`*` and `?`), sorted by name so enumeration order is deterministic.
+    /// Enumerate one directory with the entries' full names: `(long name,
+    /// entry)` pairs, in the same deterministic order as [`Vfs::list`].
     ///
-    /// A directory that does not exist, or that names a file, yields nothing —
-    /// the shell's "no more files" answer, and the reason a scan that matches
-    /// nothing terminates instead of spinning (review focus 1).
-    pub fn list(&self, dos_dir: &str, pattern: &str) -> Vec<Entry> {
+    /// The long name is the store's own (upper-case, normalised) component —
+    /// exactly what [`Vfs::resolve`] accepts back — and it is the whole name:
+    /// [`Entry::name`] truncates at [`NAME_BYTES`] bytes, but a find context
+    /// has to report the full name (Batch B's review minor 8) or the guest
+    /// could never ask for the file it was told about. Sorting is by that
+    /// full name; within one directory it is equivalent to sorting by path
+    /// (the parent prefix is shared), so [`Vfs::list`] order is unchanged.
+    pub fn list_named(&self, dos_dir: &str, pattern: &str) -> Vec<(String, Entry)> {
         let Some(key) = normalise(dos_dir) else {
             return Vec::new();
         };
@@ -205,7 +209,7 @@ impl Vfs {
                 false => self.files.get(path).map_or(0, |b| b.len() as u32),
             };
             out.push((
-                path.as_str(),
+                name,
                 Entry {
                     name: name_field(name),
                     is_dir,
@@ -215,9 +219,20 @@ impl Vfs {
         }
         // Sort on the full path, not on the 12-byte field: two long names can
         // truncate to the same field, and enumeration order must not depend on
-        // which map they came from.
+        // which map they came from. Within one directory the entries share
+        // their parent, so sorting by component equals sorting by path.
         out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        out.into_iter().map(|(_, entry)| entry).collect()
+        out.into_iter().map(|(name, entry)| (name.to_string(), entry)).collect()
+    }
+
+    /// Enumerate one directory: entries whose name matches the DOS `pattern`
+    /// (`*` and `?`), sorted by name so enumeration order is deterministic.
+    ///
+    /// A directory that does not exist, or that names a file, yields nothing —
+    /// the shell's "no more files" answer, and the reason a scan that matches
+    /// nothing terminates instead of spinning (review focus 1).
+    pub fn list(&self, dos_dir: &str, pattern: &str) -> Vec<Entry> {
+        self.list_named(dos_dir, pattern).into_iter().map(|(_, entry)| entry).collect()
     }
 
     /// Create a directory (`_wmkdir`). One level, like DOS: the parent must

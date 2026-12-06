@@ -173,6 +173,18 @@
 //! 0x100cb _filesize           (handle) → size (0: the table carries no bytes)
 //! 0x100f0 _ReadFile           (handle,buf,n) → 0 bytes: every file is empty
 //! 0x100e3 _agetcurdir         (buf,len) → writes "A:\", returns the length
+//! 0x10270 _wfindfirst         (UTF16 pattern, ctx*, attrib_mask) → 0 when the
+//!                              first match was written into the context, -1
+//!                              when the directory or pattern yields nothing.
+//!                              The context's opaque word (+0x00) carries an
+//!                              emulator-side index — never the host `DIR*`
+//!                              the reference stores there.
+//! 0x10271 _wfindnext          (ctx*) → 0 on the next match, -1 when the
+//!                              enumeration is exhausted. Names are reported
+//!                              through guest buffers the layer owns: a
+//!                              generated 8.3 short name plus the full long
+//!                              name in UTF-16, so what the guest reads back
+//!                              is always a name `Vfs::resolve` accepts.
 //! ```
 //!
 //! ## The file table, honestly
@@ -201,6 +213,7 @@
 //! ```
 
 use crate::cpu::Cpu;
+use crate::vfs::{Entry, Vfs};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,6 +263,25 @@ const APPLET_INFO_SIZE: u32 = 0x84;
 const PROCESS_DESC_SIZE: u32 = 152;
 /// `_OpenFile` failure code we report (`OS_ERR_FILE_NOT_FOUND`).
 const OS_ERR_FILE_NOT_FOUND: u32 = 0x02;
+
+/// `find_context_t` size in bytes (refs/primeshim/src/filesystem.c:400-471:
+/// opaque words +0x00/+0x04, `filename_lfn` +0x08, `filename` +0x0c,
+/// `filename2_alt` +0x10, `size` +0x14, mtime/btime/atime +0x18/+0x1c/+0x20,
+/// `attrib_mask` +0x24, `attrib` +0x25).
+const FIND_CONTEXT_SIZE: u32 = 0x28;
+/// FAT attribute: the entry is a directory (refs/primeshim/src/filesystem.c:407).
+const ATTR_DIR: u32 = 0x10;
+/// Live `_wfindfirst` enumerations allowed. The reference keeps a host `DIR*`
+/// per scan and closes it in `_findclose`; this layer has no close arm yet,
+/// so the cap is what keeps a hammering boot bounded (its census run leans on
+/// these two services for 82% of its calls at 2M steps).
+const FIND_HANDLE_CAP: usize = 32;
+/// Guest bytes reserved per find handle for the generated 8.3 short name.
+const FIND_SFN_BYTES: u32 = 16;
+/// Guest bytes reserved per find handle for the UTF-16 long name and its
+/// `char*` mirror: `DOS_PATHNAME_MAX` leaves room for any single component
+/// twice over, so the longest workspace name (26 characters) fits easily.
+const FIND_LFN_BYTES: u32 = (DOS_PATHNAME_MAX * 2) as u32;
 
 /// `THREAD_PRIORITY_NORMAL` (primeu2 common.h).
 const THREAD_PRIORITY_NORMAL: u32 = 8;
@@ -629,6 +661,41 @@ struct Queue {
     capacity: u32,
 }
 
+/// One live directory enumeration, kept emulator side. The guest context
+/// holds only this handle's index — never a host pointer, the ruling that
+/// keeps `prime-core` wasm-clean and the guest RAM honest.
+///
+/// `entries` carries the **full** long name next to each [`Entry`]:
+/// `Entry::name` truncates at 12 bytes, but the context must report the whole
+/// name or the guest could never resolve the file it was told about (Batch
+/// B's review minor 8 — the truncated field is never fed back to
+/// `Vfs::resolve`).
+struct FindHandle {
+    /// The matched entries with their full long names, in list order.
+    entries: Vec<(String, Entry)>,
+    /// Index of the next entry to report (`_wfindnext` advances by one).
+    next: usize,
+    /// The directory that was listed, DOS form. Kept per the plan's struct —
+    /// the natural consumer is a future `_findclose`/report arm (the
+    /// reference's state carries the search path for the same reason,
+    /// refs/primeshim/src/filesystem.c:474-479).
+    #[allow(dead_code)]
+    dir: String,
+    /// Guest buffer for the 8.3 short name of the current match. Allocated
+    /// once per handle and rewritten per match: the reference frees and
+    /// re-allocates its strings every call, but nothing observable depends
+    /// on the address changing, and one buffer per handle keeps a long boot
+    /// bounded.
+    sfn_buf: u32,
+    /// Guest buffer for the UTF-16 long name of the current match.
+    lfn_buf: u32,
+    /// Guest buffer for the long-name mirror (`filename2_alt`).
+    alt_buf: u32,
+    /// The caller's attribute mask, echoed into the context at +0x24 as
+    /// primeu2 does (refs/primeu2/PrimU/svc_filesystem.cpp:715).
+    attrib_mask: u32,
+}
+
 struct State {
     generation: u32,
     arena_start: u32,
@@ -662,6 +729,9 @@ struct State {
     files: Vec<(String, u32)>,
     /// Open file handles: `(handle, file index, position)`.
     open_files: Vec<(u32, usize, u32)>,
+    /// Live directory enumerations (`_wfindfirst`), bounded by
+    /// [`FIND_HANDLE_CAP`].
+    find_handles: Vec<FindHandle>,
     /// Format strings seen by `WriteComDebugMsg`, newest last (max 8).
     debug_log: Vec<String>,
     /// Stable 152-byte process descriptor from `ProgramIsRunningA`.
@@ -699,6 +769,7 @@ impl State {
             slept_ms: 0,
             files: Vec::new(),
             open_files: Vec::new(),
+            find_handles: Vec::new(),
             debug_log: Vec::new(),
             process_desc: 0,
             recent: VecDeque::new(),
@@ -992,6 +1063,34 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::new());
 }
 
+thread_local! {
+    /// The workspace the filesystem services serve: loaded once by the driver
+    /// ([`Vfs::from_dir`]) and owned by the service layer from
+    /// [`attach_workspace`] on. `None` means no disks are attached and every
+    /// filesystem service answers its error contract — never the host.
+    static WORKSPACE: RefCell<Option<Vfs>> = RefCell::new(None);
+}
+
+/// Attach (or replace) the workspace the filesystem services serve.
+///
+/// The walk into the host tree happens once, here, at attach time; from this
+/// point on the service arms only ever read the loaded value. A boot does not
+/// clear it (it is the machine's disks, not per-boot accounting), so a driver
+/// attaches once and boots.
+pub fn attach_workspace(vfs: Vfs) {
+    WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
+}
+
+/// Live directory enumerations (`_wfindfirst` handles), for tests and reports.
+pub fn find_handles() -> usize {
+    STATE.with(|cell| cell.borrow().find_handles.len())
+}
+
+/// Files currently open through the service layer, for tests and reports.
+pub fn open_file_count() -> usize {
+    STATE.with(|cell| cell.borrow().open_files.len())
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
@@ -1155,6 +1254,9 @@ mod s {
     pub const WRITE_COM_DEBUG_MSG: u32 = 0x102a1;
     pub const FIND_RESOURCE_W: u32 = 0x10293;
     pub const FREE_LIBRARY: u32 = 0x10297;
+    // directory enumeration over the attached workspace VFS
+    pub const FIND_FIRST: u32 = 0x10270;
+    pub const FIND_NEXT: u32 = 0x10271;
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -1173,6 +1275,27 @@ fn read_cstr(cpu: &mut Cpu, addr: u32, max: usize) -> String {
         out.push(b as u8 as char);
     }
     out
+}
+
+/// Read a NUL-terminated UTF-16LE guest string, bounded by `max` units.
+///
+/// `_wfindfirst`'s pattern argument is a `const UTF16 *`
+/// (refs/primeshim/src/filesystem.c:1023); lossy decoding is deterministic —
+/// the alternative (an error on unpaired surrogates) is a panic vector the
+/// guest should not hold.
+fn read_utf16(cpu: &mut Cpu, addr: u32, max: usize) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    for i in 0..max {
+        let unit = cpu.bus.read16(addr + (i as u32) * 2) & 0xffff;
+        if unit == 0 {
+            break;
+        }
+        units.push(unit as u16);
+    }
+    String::from_utf16_lossy(&units)
 }
 
 /// Write a NUL-terminated guest string, never past `cap` bytes (including the
@@ -1307,6 +1430,115 @@ fn afn_merge(cpu: &mut Cpu, path: u32, drive: &str, dirname: &str, basename: &st
     }
     write_cstr(cpu, path, &out, DOS_PATHNAME_MAX);
     result
+}
+
+/// Generate the 8.3 short name for a long name, as the reference does for the
+/// find context's `filename` field: upper-case ASCII alphanumerics only, 8/3
+/// caps, `~1` when the base was cut (`generate_8_3_name`,
+/// refs/primeshim/src/filesystem.c:744).
+///
+/// One divergence, ruled by the plan's own find test: primeshim formats through
+/// `sprintf("%-8s.%-3s")` and trims only the *trailing* spaces
+/// (refs/primeshim/src/filesystem.c:777-783), which leaves the interior
+/// padding in place (`SDKLIB  .DLL`); the test pins the compact form
+/// (`SDKLIB.DLL`), which is what primeu2's `create_sfn` produces
+/// (refs/primeu2/PrimU/svc_filesystem.cpp:498). We generate compact names
+/// and keep the tilde rule.
+fn generate_8_3_name(lfn: &str) -> String {
+    let bytes = lfn.as_bytes();
+    // Split at the last dot, unless it is the leading character.
+    let (base, ext) = match bytes.iter().rposition(|b| *b == b'.') {
+        Some(dot) if dot > 0 => (&bytes[..dot], &bytes[dot + 1..]),
+        _ => (bytes, &bytes[..0]),
+    };
+    let mut sfn_base = [0u8; 9];
+    let mut j = 0usize;
+    for &b in base {
+        if j == 8 {
+            break;
+        }
+        let c = b.to_ascii_uppercase();
+        if c.is_ascii_alphanumeric() {
+            sfn_base[j] = c;
+            j += 1;
+        }
+    }
+    if base.len() > 8 {
+        // The reference overwrites positions 6 and 7 whatever they hold; when
+        // fewer alphanumerics survived, the C string ends first and the tilde
+        // is invisible. The NUL-aware view below reproduces exactly that.
+        sfn_base[6] = b'~';
+        sfn_base[7] = b'1';
+    }
+    let mut sfn_ext = [0u8; 4];
+    let mut j = 0usize;
+    for &b in ext {
+        if j == 3 {
+            break;
+        }
+        let c = b.to_ascii_uppercase();
+        if c.is_ascii_alphanumeric() {
+            sfn_ext[j] = c;
+            j += 1;
+        }
+    }
+    let cstr = |field: &[u8]| {
+        String::from_utf8_lossy(&field[..field.iter().position(|b| *b == 0).unwrap_or(field.len())])
+            .into_owned()
+    };
+    let base_str = cstr(&sfn_base);
+    let ext_str = cstr(&sfn_ext);
+    if ext_str.is_empty() {
+        base_str
+    } else {
+        format!("{base_str}.{ext_str}")
+    }
+}
+
+/// Populate the guest find context for `handle`'s next entry, exactly as
+/// `_afindnext` does (refs/primeshim/src/filesystem.c:955-980), and without
+/// ever writing a host pointer into guest RAM:
+///
+/// ```text
+///   +0x00  u32   the emulator-side index (unk0: primeshim's DIR* slot)
+///   +0x04  u32   the 8.3 short name buffer (unk4: primeshim parks a
+///                0xdeadbeef sentinel here; we park the same pointer as
+///                `filename`, which is what the plan's tests read)
+///   +0x08  u32   filename_lfn : UTF-16 long name
+///   +0x0c  u32   filename     : generated 8.3 short name
+///   +0x10  u32   filename2_alt: the long name (the reference's mirror)
+///   +0x14  u32   size
+///   +0x18/+0x1c/+0x20  mtime/btime/atime: 0 — the reference reads the host
+///          clock here, and prime-core has none, so the findfirst memset's
+///          zeroes stand (deterministic, and honest about having no clock)
+///   +0x24  u8    attrib_mask (the caller's mask, as primeu2 echoes it)
+///   +0x25  u8    attrib: ATTR_DIR for directories, else 0 (all workspace
+///          files are writable, so the reference's ATTR_READONLY never fires)
+/// ```
+fn fill_find_match(cpu: &mut Cpu, ctx: u32, h: &mut FindHandle) {
+    let (long, entry) = &h.entries[h.next];
+    let sfn = generate_8_3_name(long);
+    // 8.3 short name: written once, pointed at from both slots that name it.
+    write_cstr(cpu, h.sfn_buf, &sfn, FIND_SFN_BYTES as usize);
+    // UTF-16 long name (filename_lfn), NUL-terminated.
+    let mut off = 0u32;
+    for unit in long.encode_utf16().take((FIND_LFN_BYTES as usize / 2).saturating_sub(1)) {
+        cpu.bus.write16(h.lfn_buf + off, unit as u32);
+        off += 2;
+    }
+    cpu.bus.write16(h.lfn_buf + off, 0);
+    // Long-name mirror (filename2_alt): the ASCII form, as in primeshim.
+    write_cstr(cpu, h.alt_buf, long, FIND_LFN_BYTES as usize);
+    cpu.bus.write32(ctx + 0x04, h.sfn_buf);
+    cpu.bus.write32(ctx + 0x08, h.lfn_buf);
+    cpu.bus.write32(ctx + 0x0c, h.sfn_buf);
+    cpu.bus.write32(ctx + 0x10, h.alt_buf);
+    cpu.bus.write32(ctx + 0x14, entry.size);
+    cpu.bus.write32(ctx + 0x18, 0); // mtime
+    cpu.bus.write32(ctx + 0x1c, 0); // btime
+    cpu.bus.write32(ctx + 0x20, 0); // atime
+    cpu.bus.write8(ctx + 0x24, h.attrib_mask & 0xff);
+    cpu.bus.write8(ctx + 0x25, if entry.is_dir { ATTR_DIR } else { 0 });
 }
 
 /// Run one service. Returns `(value_for_r0, implemented)`.
@@ -1892,6 +2124,98 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             (0, true)
         }
 
+        // ---- directory enumeration over the attached workspace -----------
+        s::FIND_FIRST => {
+            // _wfindfirst(const UTF16 *fnmatch, find_context_t *ctx,
+            //             int attrib_mask) — refs/primeshim/src/filesystem.c:1023:
+            // the pattern is UTF-16, the context is 0x28 bytes, and the answer
+            // is the _afindnext contract (0 on a match, -1 when there is
+            // none, refs/primeshim/src/filesystem.c:983).
+            if a1 == 0 {
+                return (u32::MAX, true);
+            }
+            // Read the pattern before touching the context: a caller may pass
+            // buffers that alias (the plan's own find test does), and inputs
+            // are consumed before outputs are initialised. The reference
+            // memsets first (filesystem.c:863), which is only safe because its
+            // pattern and context never alias.
+            let pattern = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            // The memset leaves a zeroed context on every failure path, so a
+            // failed find's next findnext is exhausted (index 0 = no handle).
+            for off in (0..FIND_CONTEXT_SIZE).step_by(4) {
+                cpu.bus.write32(a1 + off, 0);
+            }
+            // Split the last component off as the pattern
+            // (refs/primeshim/src/filesystem.c:869-881). A bare pattern is
+            // looked up in the current directory, which this layer always
+            // answers as A:\ (AGETCURDIR's pinned answer).
+            let (dir, pat) = match pattern.rfind(['\\', '/']) {
+                Some(i) => (pattern[..=i].to_string(), pattern[i + 1..].to_string()),
+                None => ("A:\\".to_string(), pattern),
+            };
+            // No workspace attached: the error contract, never the host
+            // (the census boots hit this arm with no workspace attached).
+            let entries = WORKSPACE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|vfs| vfs.list_named(&dir, &pat))
+                    .unwrap_or_default()
+            });
+            // A missing directory, a file where a directory was asked for, or
+            // a pattern that matches nothing: no handle is created, and the
+            // caller sees the reference's "no more files" (-1).
+            if entries.is_empty() {
+                return (u32::MAX, true);
+            }
+            if st.find_handles.len() >= FIND_HANDLE_CAP {
+                return (u32::MAX, true);
+            }
+            // One guest scratch block per handle, carved into the three name
+            // buffers; it is rewritten (never re-grown) on every match.
+            let block = match st.alloc(cpu, FIND_SFN_BYTES + 2 * FIND_LFN_BYTES) {
+                Some(addr) => addr,
+                None => return (u32::MAX, true),
+            };
+            st.find_handles.push(FindHandle {
+                entries,
+                next: 0,
+                dir,
+                sfn_buf: block,
+                lfn_buf: block + FIND_SFN_BYTES,
+                alt_buf: block + FIND_SFN_BYTES + FIND_LFN_BYTES,
+                attrib_mask: a2,
+            });
+            // The opaque field (unk0, where the reference keeps its DIR*)
+            // holds the emulator-side index: 1-based, because 0 is what a
+            // fresh context holds after the memset above.
+            let index = st.find_handles.len() as u32;
+            cpu.bus.write32(a1 + 0x00, index);
+            let handle = st.find_handles.last_mut().expect("just pushed");
+            fill_find_match(cpu, a1, handle);
+            handle.next = 1;
+            (0, true)
+        }
+        s::FIND_NEXT => {
+            // _wfindnext(find_context_t *ctx) — refs/primeshim/src/filesystem.c:1031:
+            // interchangeable with _afindnext, advancing by the emulator-side
+            // index and answering 0 on a match, -1 when exhausted
+            // (refs/primeshim/src/filesystem.c:983).
+            if a0 == 0 {
+                return (u32::MAX, true);
+            }
+            let index = cpu.bus.read32(a0 + 0x00);
+            let handle = match index.checked_sub(1).and_then(|i| st.find_handles.get_mut(i as usize)) {
+                Some(handle) => handle,
+                None => return (u32::MAX, true),
+            };
+            if handle.next >= handle.entries.len() {
+                return (u32::MAX, true);
+            }
+            fill_find_match(cpu, a0, handle);
+            handle.next += 1;
+            (0, true)
+        }
+
         _ => (0, false),
     }
 }
@@ -2004,6 +2328,8 @@ pub fn state(number: u32) -> ServiceState {
         s::AFN_SPLIT => Ported { reference: "refs/primeshim/src/filesystem.c:1219 (FNSPLIT_* mask of the parts found)" },
         s::AFN_MERGE => Ported { reference: "refs/primeshim/src/filesystem.c:1291" },
         s::AGETCURDIR => Invented { reference: "refs/primeshim/src/syscall_stubs.c:233 (weak return 0; we write A:\\ and return its length)" },
+        s::FIND_FIRST => Ported { reference: "refs/primeshim/src/filesystem.c:1023 (_wfindfirst: UTF-16 pattern, attrib_mask) and :400-471 (find_context_t; the opaque field +0x00 holds an emulator-side index, never the reference's host DIR*)" },
+        s::FIND_NEXT => Ported { reference: "refs/primeshim/src/filesystem.c:1031 (_wfindnext delegates to _afindnext) and :983 (return 0 on a match, -1 when the directory is exhausted); the context is filled as :955-980 describes — the 8.3 short name generated by :744, the long name in filename_lfn, ATTR_DIR at +0x25" },
         s::OPEN_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1450 (the reference opens real files; we serve a byte-less in-RAM table until the VFS lands)" },
         s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
         s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (every built-in entry is empty, so a read is the reference's EOF answer: 0)" },
