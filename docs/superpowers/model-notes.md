@@ -54,3 +54,23 @@ on this machine are CPU-heavy enough that sequential dispatch is also the comput
 friendly choice). Model selection is verified per dispatch: every implementer report
 must state the model id it ran as, and a dispatch that fails `config_name` is corrected
 before work starts.
+
+## How the routing actually works in Vibe (verified 2026-12-06)
+
+`config_name` on a spawn takes a **subagent type**, not a model alias: the built-ins are
+`default` (the session's own model) and `explore` (read-only). Per-subagent models come
+from agent profiles — `~/.vibe/agents/NAME.toml` with `agent_type = "subagent"` and
+`active_model` set to an alias from `[[models]]` — and **Vibe loads them at startup**:
+profiles created mid-session are invisible (`subagent_type_not_found`) until restart.
+`active_model` never falls back: an unknown alias rejects the agent file outright.
+
+This project's three profiles live in `~/.vibe/agents/`:
+
+| profile | `active_model` | role |
+| --- | --- | --- |
+| `impl-glm` | `zai-glm-5-3` | batches A, C, D (integration implementer) |
+| `impl-ds` | `deepseek-v4-1-flash-1017` | batch B (transcription implementer) |
+| `reviewer-ml` | `mistral-large-4-0` | all task reviews + the final whole-branch review |
+
+`mistral-large-4-0` needed a `[[models]]` entry in `~/.vibe/config.toml` (it was catalog
+but not config); it was added 2026-12-06, backup at `~/.vibe/config.toml.pre-sdd`.
