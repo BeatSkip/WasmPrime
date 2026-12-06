@@ -19,3 +19,7 @@
 *.exe   binary
 *.so    binary
 *.dex   binary
+
+# the committed Disk A:/C: tree is data, not text: newline normalisation would
+# change its bytes, and therefore the workspace fingerprint the replay feed pins
+workspace/** -text

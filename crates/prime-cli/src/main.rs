@@ -36,6 +36,8 @@
 //! | `--trace N` | print the first N instructions with registers |
 //! | `--trace-all` | dump every instruction to `analysis-trace.txt` |
 //! | `--dump ADDR:LEN` | hex dump of emulated memory (both hex) |
+//! | `--feed PATH` | replay a recorded feed (refused if it names another workspace) |
+//! | `--feed-write PATH` | write the feed this run used |
 //!
 //! # Case study: "why is pc 0?"
 //!
@@ -67,11 +69,14 @@
 //! * stack depth/health (a frame that ran off the stack shows up as `pc` being
 //!   popped from an unwritten slot).
 
+use prime_core::feed::{image_fingerprint, Feed, FEED_VERSION};
 use prime_core::soc::{FaultSnapshot, StopReason};
+use prime_core::vfs::Vfs;
 use prime_core::{Fault, Soc};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::path::Path;
 
 // ---------------------------------------------------------------------------
 // Minimal decoder: enough to say what an instruction *is* in the fault report.
@@ -1640,6 +1645,8 @@ fn main() {
     let mut audit = true;
     let mut hle_report = false;
     let mut dump: Option<(u32, u32)> = None;
+    let mut feed_path: Option<String> = None;
+    let mut feed_write: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1693,12 +1700,19 @@ fn main() {
                     u32::from_str_radix(l.trim_start_matches("0x"), 16).expect("bad hex len"),
                 ));
             }
+            "--feed" => {
+                feed_path = Some(args.next().expect("--feed needs a path"));
+            }
+            "--feed-write" => {
+                feed_write = Some(args.next().expect("--feed-write needs a path"));
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
                      \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
                      \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]\n\
-                     \x20                [--hle-report]"
+                     \x20                [--hle-report]\n\
+                     \x20                [--feed PATH] [--feed-write PATH]"
                 );
                 return;
             }
@@ -1708,6 +1722,44 @@ fn main() {
 
     let path = path.expect("usage: prime-run <image> [--steps N]");
     let image = fs::read(&path).expect("cannot read image");
+
+    // ---- replay feed ------------------------------------------------------
+    // Recorded input, not a switch on the emulator: `--feed` replays a recorded
+    // machine identity and `--feed-write` records the one this run used. Both
+    // are no-ops without the flag, so an unflagged run prints exactly what it
+    // always did and loads nothing.
+    let mut feed = Feed::default_for_boot();
+    feed.image_fnv = image_fingerprint(&image);
+    feed.steps = max_steps;
+    if let Some(p) = &feed_path {
+        let text = match fs::read_to_string(p) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("cannot read feed {p}: {err}");
+                std::process::exit(2);
+            }
+        };
+        // The workspace half of the check is the *loaded* tree, hashed by the
+        // one FNV both sides share, so a feed recorded against other disk
+        // contents is refused before boot instead of replayed against the wrong
+        // disk (review focus 5). Walking the host tree is this harness's job;
+        // prime-core never does it while the machine runs.
+        let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace");
+        let workspace_fnv = match Vfs::from_dir(&workspace_dir) {
+            Ok(vfs) => vfs.fingerprint(),
+            Err(err) => {
+                eprintln!("cannot load workspace {}: {err}", workspace_dir.display());
+                std::process::exit(2);
+            }
+        };
+        match Feed::decode_checked(&text, workspace_fnv) {
+            Ok(recorded) => feed = recorded,
+            Err(err) => {
+                eprintln!("feed refused: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     let mut soc = match Soc::boot(&image) {
         Ok(soc) => soc,
@@ -1753,6 +1805,26 @@ fn main() {
         gates
     );
     println!();
+
+    // The feed is the run's *input*, so it is pushed into the service layer
+    // before the first instruction, and reported only when a flag asked for it:
+    // an unflagged run prints exactly what it printed before.
+    feed.apply_to_svc();
+    if let Some(p) = &feed_path {
+        println!(
+            "feed       : {p} (version {FEED_VERSION}, {} key events, workspace 0x{:016x})",
+            feed.keys.len(),
+            feed.workspace_fnv
+        );
+    }
+    if let Some(p) = &feed_write {
+        let text = feed.encode();
+        if let Err(err) = fs::write(p, &text) {
+            eprintln!("cannot write feed {p}: {err}");
+            std::process::exit(2);
+        }
+        println!("feed-write : {p} ({} bytes)", text.len());
+    }
 
     if let Some((addr, len)) = dump {
         dump_memory(&mut soc, addr, len);
