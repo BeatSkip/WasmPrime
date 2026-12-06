@@ -116,8 +116,11 @@
 //! 0x1001b OSPeekMsgQue        (q) → 1 if a message is waiting, else 0
 //! 0x1001c OSGetMsgQue         (q,out) → 1 and *out = msg, 0 if empty
 //! 0x1001d OSCloseMsgQue       (q) → 1
-//! 0x1001e InterruptInitialize (irq,arg,fn) → 1, remembers fn per irq
-//! 0x1001f/20/21/22 Interrupt Enable/Disable/Done/SetMode → 1 (state only)
+//! 0x1001e InterruptInitialize (irq,arg,fn) → 1, remembers fn per irq and
+//!                              enables the timer's irq (timer.c:162-175)
+//! 0x1001f InterruptEnable      (irq) → 1, opens the timer's delivery mask
+//! 0x10020 InterruptDisable    (irq) → 1, closes it (timer.c:178-186)
+//! 0x10021/22 Interrupt Done/SetMode → 1 (no-ops, timer.c:188-193)
 //! 0x10023/24 Disable/EnableAutoSync → 0
 //! 0x10025 getvect             (vec) → callable "return 0" stub | 1, stable per
 //!                              vector (the firmware installs it as a default
@@ -845,6 +848,14 @@ struct State {
     /// irq → handler, vector → handler.
     irq_handlers: Vec<(u32, u32)>,
     vectors: Vec<(u32, u32)>,
+    /// The timer irq's enable mask: `InterruptInitialize` and
+    /// `InterruptEnable` set it, `InterruptDisable` clears it — the
+    /// emulator-side twin of the reference's single `g_irq_enabled`
+    /// (`refs/primeshim/src/timer.c:28,174,178-186`). Delivery consults it
+    /// at every step boundary; a closed mask suppresses and *reports*
+    /// (spec §8.4's divergence — the reference fires inside critical
+    /// sections, `timer.c:53-56`).
+    timer_enabled: bool,
     timer1_handler: u32,
     lcd_on: bool,
     contrast: u32,
@@ -899,6 +910,7 @@ impl State {
             implemented: Vec::new(),
             irq_handlers: Vec::new(),
             vectors: Vec::new(),
+            timer_enabled: false,
             timer1_handler: 0,
             lcd_on: true,
             contrast: 0x40,
@@ -1264,6 +1276,31 @@ pub fn find_handles() -> usize {
 /// Files currently open through the service layer, for tests and reports.
 pub fn open_file_count() -> usize {
     STATE.with(|cell| cell.borrow().open_files.len())
+}
+
+/// The handler registered for the timer's irq (`InterruptInitialize`'s `fn`),
+/// the delivery site's ordinary-call target.
+///
+/// `None` while nothing (or a NULL `fn`) is registered: the reference guards
+/// delivery with `g_callback_fun != NULL` (`refs/primeshim/src/timer.c:53-56`),
+/// and that guard lives here. Like the rest of this layer's accessors, the
+/// value reflects the last dispatch's state — a boot that never dispatched
+/// has registered nothing.
+pub fn timer_handler() -> Option<u32> {
+    STATE.with(|cell| {
+        cell.borrow()
+            .irq_handlers
+            .iter()
+            .find(|(irq, _)| *irq == crate::timer::TIMER_IRQ)
+            .and_then(|&(_, handler)| (handler != 0).then_some(handler))
+    })
+}
+
+/// Whether the timer's irq may deliver its callback: `InterruptInitialize`
+/// and `InterruptEnable` set the mask, `InterruptDisable` clears it
+/// (`refs/primeshim/src/timer.c:174,178-186`).
+pub fn timer_enabled() -> bool {
+    STATE.with(|cell| cell.borrow().timer_enabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2056,15 +2093,45 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
         // ---- interrupts ---------------------------------------------------
         s::INTERRUPT_INITIALIZE => {
             // InterruptInitialize(irq, arg, handler): remember the handler so
-            // GetVector-style chaining sees a real value.
+            // GetVector-style chaining sees a real value, and — for the
+            // timer's irq — open the delivery mask. PrimeShim's
+            // SDKLIB_InterruptInitialize stores the callback and sets
+            // `g_irq_enabled = true` ("Usually Init implies Enable, but we
+            // strictly follow API", refs/primeshim/src/timer.c:162-175);
+            // the reference cannot distinguish irqs (it has exactly one),
+            // so this arm moves the mask only when the call is about
+            // `TIMER_IRQ` — the faithful reading for the irq it models.
             let handler = a2;
             match st.irq_handlers.iter_mut().find(|(irq, _)| *irq == a0) {
                 Some(entry) => entry.1 = handler,
                 None => st.irq_handlers.push((a0, handler)),
             }
+            if a0 == crate::timer::TIMER_IRQ {
+                st.timer_enabled = true;
+            }
             (1, true)
         }
-        s::INTERRUPT_ENABLE | s::INTERRUPT_DISABLE | s::INTERRUPT_DONE | s::INTERRUPT_SET_MODE => {
+        s::INTERRUPT_ENABLE => {
+            // SDKLIB_InterruptEnable sets `g_irq_enabled = true`
+            // (refs/primeshim/src/timer.c:178-181); gated to the timer's irq
+            // for the same reason as above.
+            if a0 == crate::timer::TIMER_IRQ {
+                st.timer_enabled = true;
+            }
+            (1, true)
+        }
+        s::INTERRUPT_DISABLE => {
+            // SDKLIB_InterruptDisable clears `g_irq_enabled = false`
+            // (refs/primeshim/src/timer.c:183-186).
+            if a0 == crate::timer::TIMER_IRQ {
+                st.timer_enabled = false;
+            }
+            (1, true)
+        }
+        // InterruptDone is a no-op in the reference ("In this simulation, we
+        // do nothing", refs/primeshim/src/timer.c:188-193); SetMode is weak
+        // `return 0` there (syscall_stubs.c:40).
+        s::INTERRUPT_DONE | s::INTERRUPT_SET_MODE => {
             (1, true)
         }
         s::DISABLE_AUTOSYNC | s::ENABLE_AUTOSYNC => (0, true),
@@ -2613,10 +2680,10 @@ pub fn state(number: u32) -> ServiceState {
         s::OS_CLOSE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:729" },
 
         // ---- interrupts
-        s::INTERRUPT_INITIALIZE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:36 (weak return 0; we also remember the handler so vector chaining sees it)" },
-        s::INTERRUPT_ENABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:37 (weak return 0; we answer 1 = success)" },
-        s::INTERRUPT_DISABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:38 (weak return 0; we answer 1 = success)" },
-        s::INTERRUPT_DONE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:39 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_INITIALIZE => Ported { reference: "refs/primeshim/src/timer.c:162-175 (stores the callback fn and sets g_irq_enabled = true; we gate the mask to TIMER_IRQ — the reference has exactly one irq)" },
+        s::INTERRUPT_ENABLE => Ported { reference: "refs/primeshim/src/timer.c:178-181 (sets g_irq_enabled = true, gated to TIMER_IRQ)" },
+        s::INTERRUPT_DISABLE => Ported { reference: "refs/primeshim/src/timer.c:183-186 (clears g_irq_enabled, gated to TIMER_IRQ)" },
+        s::INTERRUPT_DONE => Ported { reference: "refs/primeshim/src/timer.c:188-193 (\"In this simulation, we do nothing\")" },
         s::INTERRUPT_SET_MODE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:40 (weak return 0; we answer 1 = success)" },
         s::DISABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:41 (weak return 0)" },
         s::ENABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:42 (weak return 0)" },
