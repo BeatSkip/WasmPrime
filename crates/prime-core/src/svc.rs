@@ -80,6 +80,22 @@
 //! Both are outside this file (decoder and SoC boot respectively); the service
 //! layer's part is to make every pointer it hands out real, which it now does.
 //!
+//! # The mask state and the blocked waits (spec §8.4)
+//!
+//! The reference's *only* delivery gate is `g_irq_enabled`
+//! (`refs/primeshim/src/timer.c:28`), set by `InterruptInitialize`/`Enable`
+//! and cleared by `InterruptDisable` (`timer.c:174,178-186`) — and its timer
+//! worker fires the callback **inside critical sections**, because host
+//! pthread mutexes do not mask it (`timer.c:53-56`; the research notes' §1.3
+//! verdict). That is spec §8.4's flagged divergence, and this layer's
+//! contract: the delivery site honours the firmware's mask state — the irq
+//! disabled **or** a critical section held ([`critical_depth`]) — and the
+//! suppression is *reported*, never silently dropped. The same honesty
+//! covers waits: a serial core answers every wait at once (`WAIT_TIMEOUT`
+//! when the object cannot satisfy it), so an unsatisfiable wait is
+//! *reported as a block* ([`wait_blocks`]) instead of burning budget
+//! invisibly.
+
 //! # Service table implemented here (number → name → behaviour)
 //!
 //! Everything below is real; anything else returns 0, is counted, and is
@@ -443,6 +459,30 @@ impl std::fmt::Display for SlotFill {
             self.object, self.offset, self.value, self.service
         )
     }
+}
+
+/// One OS object's wait/set accounting row (spec §8.4's blocked waits).
+///
+/// A serial core answers every wait at once — `WAIT_TIMEOUT` when the
+/// object cannot satisfy it — so an unsatisfiable wait cannot *block*; it
+/// is **reported** here instead of burning budget invisibly. A row becomes
+/// a block when the object was waited on (`waits > 0`) and nothing ever set
+/// or released it (`sets == 0`); see [`wait_blocks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitStat {
+    /// The guest object (event or semaphore descriptor address).
+    pub object: u32,
+    /// `"event"` or `"semaphore"`.
+    pub kind: &'static str,
+    /// Timeout-path waits on the object.
+    pub waits: u64,
+    /// Sets (`OS_SET_EVENT`) / releases (`OS_RELEASE_SEMAPHORE`) on it.
+    pub sets: u64,
+    /// Executed-instruction count at the first wait (`cpu.instructions`).
+    pub first_step: u64,
+    /// The dispatcher's call-site pc at the first wait — a real gate call's
+    /// `svc` pc; 0 through the direct-call test ABI (below the veneer guard).
+    pub waiter_pc: u32,
 }
 
 /// Every object slot the layer has filled, oldest first (bounded).
@@ -856,6 +896,20 @@ struct State {
     /// (spec §8.4's divergence — the reference fires inside critical
     /// sections, `timer.c:53-56`).
     timer_enabled: bool,
+    /// How many critical sections the firmware currently holds: the second
+    /// half of the delivery mask. `OSEnterCriticalSection` +1,
+    /// `OSLeaveCriticalSection` saturating-sub-1, mirroring the guest-visible
+    /// entered count the arms maintain (the reference's reentrant host
+    /// mutex counts the same way,
+    /// `refs/primeu2/PrimU/svc_thread.cpp:519,539`). The reference does
+    /// **not** mask its timer with this — it fires inside critical sections
+    /// (`refs/primeshim/src/timer.c:53-56`) — which is exactly the
+    /// divergence spec §8.4 pins: we honour the firmware's mask state and
+    /// report the suppression.
+    cs_depth: u32,
+    /// Per-object wait/set accounting, first-hit order ([`wait_blocks`]
+    /// filters it).
+    wait_stats: Vec<WaitStat>,
     timer1_handler: u32,
     lcd_on: bool,
     contrast: u32,
@@ -911,6 +965,8 @@ impl State {
             irq_handlers: Vec::new(),
             vectors: Vec::new(),
             timer_enabled: false,
+            cs_depth: 0,
+            wait_stats: Vec::new(),
             timer1_handler: 0,
             lcd_on: true,
             contrast: 0x40,
@@ -1048,6 +1104,39 @@ impl State {
             self.slots.remove(0);
         }
         self.slots.push(SlotFill { object, offset, value, service });
+    }
+
+    /// Record one timeout-path wait on `object` (spec §8.4's blocked waits):
+    /// the first hit fixes the row's kind, first step and waiter pc, every
+    /// hit adds one wait.
+    fn note_wait(&mut self, object: u32, kind: &'static str, pc: u32, step: u64) {
+        match self.wait_stats.iter_mut().find(|w| w.object == object) {
+            Some(row) => row.waits += 1,
+            None => self.wait_stats.push(WaitStat {
+                object,
+                kind,
+                waits: 1,
+                sets: 0,
+                first_step: step,
+                waiter_pc: pc,
+            }),
+        }
+    }
+
+    /// Record one set/release on `object`. A set before any wait creates a
+    /// sets-only row — never a block ([`wait_blocks`] requires `waits > 0`).
+    fn note_set(&mut self, object: u32, kind: &'static str) {
+        match self.wait_stats.iter_mut().find(|w| w.object == object) {
+            Some(row) => row.sets += 1,
+            None => self.wait_stats.push(WaitStat {
+                object,
+                kind,
+                waits: 0,
+                sets: 1,
+                first_step: 0,
+                waiter_pc: 0,
+            }),
+        }
     }
 
     fn find(&self, addr: u32, kind: Kind) -> Option<usize> {
@@ -1301,6 +1390,29 @@ pub fn timer_handler() -> Option<u32> {
 /// (`refs/primeshim/src/timer.c:174,178-186`).
 pub fn timer_enabled() -> bool {
     STATE.with(|cell| cell.borrow().timer_enabled)
+}
+
+/// How many critical sections the firmware currently holds — the delivery
+/// mask's second half (spec §8.4): a tick inside a held section is
+/// suppressed and reported, where the reference fires its callback
+/// regardless (`refs/primeshim/src/timer.c:53-56`; its host pthread mutexes
+/// do not mask the timer, notes §1.3).
+pub fn critical_depth() -> u32 {
+    STATE.with(|cell| cell.borrow().cs_depth)
+}
+
+/// The blocked waits of the current boot, first-hit order: objects the
+/// firmware waited on (timeout path) that nothing ever set or released —
+/// the serial core's honest report of a wait it cannot satisfy (spec §8.4).
+pub fn wait_blocks() -> Vec<WaitStat> {
+    STATE.with(|cell| {
+        cell.borrow()
+            .wait_stats
+            .iter()
+            .filter(|w| w.waits > 0 && w.sets == 0)
+            .copied()
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,7 +1907,7 @@ fn fill_find_match(cpu: &mut Cpu, ctx: u32, h: &mut FindHandle) {
 }
 
 /// Run one service. Returns `(value_for_r0, implemented)`.
-fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
+fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
     let sp = cpu.r[13];
     let a0 = arg(cpu, sp, 0);
     let a1 = arg(cpu, sp, 1);
@@ -1913,6 +2025,9 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             if count == 0 {
                 // A real wait would block; a serial core reports a timeout so
                 // the firmware keeps making progress instead of deadlocking.
+                // The unsatisfiable wait is *reported* (spec §8.4): one row
+                // per object, one wait per call.
+                st.note_wait(a0, "semaphore", pc, cpu.instructions);
                 (WAIT_TIMEOUT, true)
             } else {
                 cpu.bus.write16(a0 + 0x08, count - 1);
@@ -1926,6 +2041,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             }
             let count = cpu.bus.read16(a0 + 0x08) & 0xffff;
             cpu.bus.write16(a0 + 0x08, (count + 1).min(0x7fff));
+            st.note_set(a0, "semaphore");
             (1, true)
         }
         s::OS_CLOSE_SEMAPHORE => {
@@ -1953,6 +2069,10 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             }
             let flag = cpu.bus.read32(a0 + 0x04);
             if flag == 0 {
+                // An unset event answers WAIT_TIMEOUT at once; the wait is
+                // *reported* (spec §8.4): one row per object, one wait per
+                // call — `OS_SET_EVENT` closes it.
+                st.note_wait(a0, "event", pc, cpu.instructions);
                 return (WAIT_TIMEOUT, true);
             }
             let latch = cpu.bus.read16(a0 + 0x08);
@@ -1967,6 +2087,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
                 return (0, true);
             }
             cpu.bus.write32(a0 + 0x04, 1);
+            st.note_set(a0, "event");
             (1, true)
         }
         s::OS_RESET_EVENT => {
@@ -2006,8 +2127,12 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             if number != s::OS_DELETE_CRITICAL && st.is_object(a0, Kind::CritSec) {
                 let depth = cpu.bus.read32(a0 + 0x08);
                 let depth = if number == s::OS_ENTER_CRITICAL {
+                    // The emulator-side depth mirrors the guest's entered
+                    // count (the delivery mask's second half, spec §8.4).
+                    st.cs_depth = st.cs_depth.wrapping_add(1);
                     depth.wrapping_add(1)
                 } else {
+                    st.cs_depth = st.cs_depth.saturating_sub(1);
                     depth.saturating_sub(1)
                 };
                 cpu.bus.write32(a0 + 0x08, depth);

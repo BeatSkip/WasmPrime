@@ -267,6 +267,10 @@ pub struct RunReport {
     /// The first suppressed step (executed-instruction count at the
     /// boundary), when at least one callback was suppressed.
     pub callback_first_suppressed: Option<u64>,
+    /// The boot's blocked waits — objects waited on (timeout path) that
+    /// nothing ever set or released — snapshotted from the service layer's
+    /// live state at report time (spec §8.4).
+    pub blocks: Vec<crate::svc::WaitStat>,
 }
 
 pub struct Soc {
@@ -582,11 +586,13 @@ impl Soc {
     ///   instruction of their own.
     /// * A due cycle with the mask closed (or with a frame already stacked —
     ///   cycles completing inside a handler wait for its return) is
-    ///   **suppressed and reported** here, never silently dropped: the
-    ///   reference's only gate is `g_irq_enabled`
-    ///   (`refs/primeshim/src/timer.c:28,53-56`); honouring the firmware's
-    ///   mask state and counting the miss is this emulator's documented
-    ///   divergence from it.
+    ///   **suppressed and reported** here, never silently dropped. The mask
+    ///   is the firmware's own state (Task 4): the irq disabled
+    ///   (`svc::timer_enabled`) **or** a critical section held
+    ///   (`svc::critical_depth`) — the deliberate, documented divergence
+    ///   from the reference, whose only gate is `g_irq_enabled` and which
+    ///   fires inside critical sections
+    ///   (`refs/primeshim/src/timer.c:28,53-56`).
     fn timer_callback_boundary(&mut self) {
         if self.cpu.r[15] == crate::timer::TIMER_CALLBACK_RETURN {
             if let Some(frame) = self.callback_frames.pop() {
@@ -599,7 +605,7 @@ impl Soc {
             return;
         }
         self.timer_pending -= 1;
-        if crate::svc::timer_enabled() {
+        if crate::svc::timer_enabled() && crate::svc::critical_depth() == 0 {
             if let Some(handler) = crate::svc::timer_handler() {
                 self.callback_frames.push(CallbackFrame { r: self.cpu.r, cpsr: self.cpu.cpsr });
                 self.cpu.r[14] = crate::timer::TIMER_CALLBACK_RETURN;
@@ -856,6 +862,7 @@ impl Soc {
             callbacks: self.callback_delivered,
             callbacks_suppressed: self.callback_suppressed,
             callback_first_suppressed: self.callback_first_suppressed,
+            blocks: crate::svc::wait_blocks(),
         }
     }
 }
