@@ -1,17 +1,22 @@
-//! Task 1: the deterministic timer block (`prime_core::timer`).
-//!
-//! Pure unit tests — no boot, no firmware. The block's time is its own: it
-//! advances only when [`TimerBlock::on_step`] is called (once per executed
+//! Task 1: the deterministic timer block (`prime_core::timer`) — pure unit
+//! tests, no boot, no firmware. The block's time is its own: it advances
+//! only when [`TimerBlock::on_step`] is called (once per executed
 //! instruction — Task 2 wires that), so verbatim storage, the synthesized
 //! TCNTO4, the steps-per-tick ratio and the stop/one-shot freezes are all
 //! testable without a machine. The register contract itself is PrimeShim's
 //! (`refs/primeshim/src/timer.c:254-279`): verbatim storage for every write
 //! of any width, and one synthesized value — a 32-bit read of `+0x40`.
+//!
+//! Task 2 adds the integration tests: the block mapped on the bus, ticking
+//! with executed instructions on the real fixture (skipped when absent).
+
+mod support;
 
 use prime_core::timer::{
-    TimerBlock, TCON, TCON_AUTO_RELOAD, TCON_MANUAL_UPDATE, TCON_START, TCNTB4, TCNTO4,
+    BASE, TimerBlock, TCON, TCON_AUTO_RELOAD, TCON_MANUAL_UPDATE, TCON_START, TCNTB4, TCNTO4,
     DEFAULT_STEPS_PER_TICK,
 };
+use support::boot;
 
 /// Latch `reload` into the counter and start it with auto-reload on — the
 /// firmware's own sequence (`0x0060_0000` then `0x0050_0000`,
@@ -153,4 +158,80 @@ fn the_ratio_is_honoured() {
         t.set_steps_per_tick(0);
     }));
     assert!(refused.is_err(), "set_steps_per_tick(0) panics");
+}
+
+// ---- Task 2 integration: the block on the bus, time with instructions ----
+
+/// The firmware's own timer bring-up writes, measured on this fixture
+/// (docs/evidence/2026-12-06-p2-timer-research-notes.md §1.2): TCNTB4 = 0xa2,
+/// then TCON 0x0060_0000 (auto-reload + manual update), then 0x0050_0000
+/// (auto-reload + start).
+fn arm_through_the_bus(soc: &mut prime_core::Soc) {
+    soc.cpu.bus.write32(BASE + TCNTB4, 0xa2);
+    soc.cpu.bus.write32(BASE + TCON, 0x0060_0000);
+    soc.cpu.bus.write32(BASE + TCON, 0x0050_0000);
+}
+
+#[test]
+fn the_firmwares_timer_writes_read_back() {
+    let Some(mut soc) = boot() else { return };
+    arm_through_the_bus(&mut soc);
+    // TCON reads back the last write verbatim — the RMW contract the
+    // firmware's own `ldr/bic/orr/str` sequence at 0x306c3060 depends on.
+    assert_eq!(soc.cpu.bus.read32(BASE + TCON), 0x0050_0000);
+    assert_eq!(soc.cpu.bus.read32(BASE + TCNTB4), 0xa2);
+}
+
+#[test]
+fn the_block_is_no_longer_unmapped() {
+    let Some(mut soc) = boot() else { return };
+    let report = soc.run(200_000);
+    assert!(report.unmapped.iter().all(|a| !(BASE..BASE + 0x44).contains(a)),
+        "the timer block is a mapped device now: {:?}", report.unmapped);
+    // The traffic is still recorded: the firmware's real timer config shows
+    // up in the device-write log and the first-touch log.
+    assert_eq!(report.device_writes.len(), 3, "the bring-up's three writes");
+    for expected in [
+        (BASE + TCNTB4, 0x0000_00a2, 0x306c_3058),
+        (BASE + TCON, 0x0060_0000, 0x306c_306c),
+        (BASE + TCON, 0x0050_0000, 0x306c_3080),
+    ] {
+        assert!(
+            report
+                .device_writes
+                .iter()
+                .any(|&(addr, size, pc, value)| addr == expected.0
+                    && size == 4
+                    && pc == expected.2
+                    && value == expected.1),
+            "missing device write {expected:?} in {:?}",
+            report.device_writes
+        );
+    }
+    assert!(
+        report.first_mmio.iter().any(|t| t.addr == BASE + TCNTB4 && t.write && t.pc == 0x306c_3058),
+        "the first timer touch is still recorded: {:?}",
+        report.first_mmio
+    );
+}
+
+#[test]
+fn ticks_advance_with_executed_instructions() {
+    // Armed before the run: 13,040 steps at 80 steps/tick is exactly the
+    // 163-tick cycle of reload 0xa2 — one cycle completes on the last step.
+    let Some(mut soc) = boot() else { return };
+    soc.cpu.bus.timer.set_steps_per_tick(80);
+    arm_through_the_bus(&mut soc);
+    let report = soc.run(13_040);
+    assert_eq!(report.steps, 13_040, "the run ends on the budget, not a fault");
+    assert_eq!(report.ticks, 163, "one full counter cycle of ticks");
+    assert!(report.timer_pending >= 1, "one cycle completed and is pending");
+    // The start bit never set: time never starts. The firmware arms the
+    // timer later than this budget (measured: no MMIO at 13,040 steps), so
+    // the report's zero is the block's own, not the firmware's.
+    let Some(mut soc) = boot() else { return };
+    soc.cpu.bus.timer.set_steps_per_tick(80);
+    let report = soc.run(13_040);
+    assert_eq!(report.ticks, 0, "with the start bit never set, no tick elapses");
+    assert_eq!(report.timer_pending, 0);
 }

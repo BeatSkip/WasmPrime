@@ -239,6 +239,12 @@ pub struct RunReport {
     pub svc_by_id: Vec<(u32, u64)>,
     /// (pc, service number) of the most recent `svc`.
     pub svc_last: Option<(u32, u32)>,
+    /// Timer ticks elapsed by the run's executed instructions (the timer
+    /// block's own accounting; see `prime_core::timer`).
+    pub ticks: u64,
+    /// Completed timer cycles whose callback is still due (delivery itself is
+    /// Task 3; until then they accumulate here).
+    pub timer_pending: u32,
 }
 
 pub struct Soc {
@@ -289,6 +295,11 @@ pub struct Soc {
     pub svc_by_id: BTreeMap<u32, u64>,
     /// (pc, service number) of the most recent `svc`.
     pub svc_last: Option<(u32, u32)>,
+    /// Completed timer cycles awaiting callback delivery. `Soc::step` advances
+    /// the bus's timer block once per executed instruction and counts every
+    /// completed cycle here; the delivery itself is Task 3, so until then
+    /// this only grows.
+    pub timer_pending: u32,
 }
 
 /// Banked-register slot for a mode (`Cpu` keeps the same order).
@@ -407,6 +418,7 @@ impl Soc {
             svc_calls: 0,
             svc_by_id: BTreeMap::new(),
             svc_last: None,
+            timer_pending: 0,
         };
         soc.install_init_frame();
         soc
@@ -530,6 +542,12 @@ impl Soc {
                 self.svc_calls += 1;
                 *self.svc_by_id.entry(id).or_insert(0) += 1;
                 self.svc_last = Some((pc, id));
+            }
+            // Time advances exactly once per executed instruction — the only
+            // place it does (the deterministic timer block owns the rest).
+            // A completed cycle is a due callback; Task 3 delivers it.
+            if self.cpu.bus.timer.on_step() {
+                self.timer_pending += 1;
             }
             self.after_step(pc, sp_before, mode_before, exception_before);
         }
@@ -725,6 +743,8 @@ impl Soc {
                 v
             },
             svc_last: self.svc_last,
+            ticks: self.cpu.bus.timer.ticks(),
+            timer_pending: self.timer_pending,
         }
     }
 }
