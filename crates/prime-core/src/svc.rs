@@ -217,6 +217,10 @@
 //!                              generated 8.3 short name plus the full long
 //!                              name in UTF-16, so what the guest reads back
 //!                              is always a name `Vfs::resolve` accepts.
+//! 0x100da _findclose          (ctx*) → 0, frees the scan slot the context's
+//!                              opaque word names and zeroes the 0x28-byte
+//!                              context; -1 for a NULL ctx, and an unknown id
+//!                              is a no-op 0 (both references agree).
 //! 0x10277 _wmkdir             (wide path) → 0 / -1: one level in the attached
 //!                              workspace, so the OS's own directory writes
 //!                              survive within a boot
@@ -862,6 +866,14 @@ struct Queue {
 /// B's review minor 8 — the truncated field is never fed back to
 /// `Vfs::resolve`).
 struct FindHandle {
+    /// The handle's identity: what the guest context's opaque word (+0x00)
+    /// carries, what `_wfindnext` advances and `_findclose` closes by.
+    /// Monotonic per boot, never a position — a close must not renumber the
+    /// survivors, which is exactly why this layer does not keep the
+    /// reference's host `DIR*` there but its own stable id, the shape of
+    /// primeu2's `g_next_find_handle` (refs/primeu2/PrimU/svc_filesystem.cpp:510,
+    /// allocated at :651).
+    slot: u32,
     /// The matched entries with their full long names, in list order.
     entries: Vec<(String, Entry)>,
     /// Index of the next entry to report (`_wfindnext` advances by one).
@@ -1029,6 +1041,11 @@ struct State {
     /// Live directory enumerations (`_wfindfirst`), bounded by
     /// [`FIND_HANDLE_CAP`].
     find_handles: Vec<FindHandle>,
+    /// Next find-handle id to mint (`_findclose` closes by it). Starts at 1 —
+    /// 0 is what a fresh context holds after `_wfindfirst`'s memset — the same
+    /// base as primeu2's `g_next_find_handle`
+    /// (refs/primeu2/PrimU/svc_filesystem.cpp:510).
+    next_find_slot: u32,
     /// Format strings seen by `WriteComDebugMsg`, newest last (max 8).
     debug_log: Vec<String>,
     /// Stable 152-byte process descriptor from `ProgramIsRunningA`.
@@ -1074,6 +1091,7 @@ impl State {
             open_files: Vec::new(),
             next_open_handle: 0x2000,
             find_handles: Vec::new(),
+            next_find_slot: 1,
             debug_log: Vec::new(),
             process_desc: 0,
             recent: VecDeque::new(),
@@ -1987,6 +2005,7 @@ mod s {
     // directory enumeration over the attached workspace VFS
     pub const FIND_FIRST: u32 = 0x10270;
     pub const FIND_NEXT: u32 = 0x10271;
+    pub const FIND_CLOSE: u32 = 0x100da;
     // stream I/O over the attached workspace VFS
     pub const CREATE_FILE: u32 = 0x102a7;
     pub const WMKDIR: u32 = 0x10277;
@@ -3746,7 +3765,13 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                 Some(addr) => addr,
                 None => return (u32::MAX, true),
             };
+            // The handle's id: monotonic per boot, so `_findclose` can free a
+            // slot without renumbering the survivors (primeu2's
+            // `g_next_find_handle`, refs/primeu2/PrimU/svc_filesystem.cpp:510,651).
+            let slot = st.next_find_slot;
+            st.next_find_slot = st.next_find_slot.wrapping_add(1);
             st.find_handles.push(FindHandle {
+                slot,
                 entries,
                 next: 0,
                 dir,
@@ -3756,10 +3781,9 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                 attrib_mask: a2,
             });
             // The opaque field (unk0, where the reference keeps its DIR*)
-            // holds the emulator-side index: 1-based, because 0 is what a
-            // fresh context holds after the memset above.
-            let index = st.find_handles.len() as u32;
-            cpu.bus.write32(a1 + 0x00, index);
+            // holds the handle's id: 1-based, because 0 is what a fresh
+            // context holds after the memset above.
+            cpu.bus.write32(a1 + 0x00, slot);
             let handle = st.find_handles.last_mut().expect("just pushed");
             fill_find_match(cpu, a1, handle);
             handle.next = 1;
@@ -3773,9 +3797,11 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             if a0 == 0 {
                 return (u32::MAX, true);
             }
-            let index = cpu.bus.read32(a0 + 0x00);
-            let handle = match index.checked_sub(1).and_then(|i| st.find_handles.get_mut(i as usize)) {
-                Some(handle) => handle,
+            let id = cpu.bus.read32(a0 + 0x00);
+            let handle = match st.find_handles.iter().position(|h| h.slot == id) {
+                // `position` only answers inside the vec, so the index is in
+                // range by construction.
+                Some(pos) => &mut st.find_handles[pos],
                 None => return (u32::MAX, true),
             };
             if handle.next >= handle.entries.len() {
@@ -3783,6 +3809,29 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             }
             fill_find_match(cpu, a0, handle);
             handle.next += 1;
+            (0, true)
+        }
+        s::FIND_CLOSE => {
+            // _findclose(find_context_t *ctx) — refs/primeshim/src/filesystem.c:1047:
+            // a NULL ctx is the one error (-1, :1049-1051); anything else
+            // frees the slot the context's opaque word names, zeroes the
+            // 0x28-byte context (:1062) and answers 0 (:1064). PrimeU2 agrees
+            // on both answers (refs/primeu2/PrimU/svc_filesystem.cpp:803-808) and
+            // closes by the same opaque word (:745-766); it zeroes only the
+            // context's pointer words (:790-793) where primeshim zeroes all
+            // 0x28 bytes — the full zero is the superset kept here, and an
+            // unknown id (0, stale, or another boot's) is the same no-op
+            // success in both, freeing nothing.
+            if a0 == 0 {
+                return (u32::MAX, true);
+            }
+            let id = cpu.bus.read32(a0 + 0x00);
+            if let Some(pos) = st.find_handles.iter().position(|h| h.slot == id) {
+                st.find_handles.remove(pos);
+            }
+            for off in (0..FIND_CONTEXT_SIZE).step_by(4) {
+                cpu.bus.write32(a0 + off, 0);
+            }
             (0, true)
         }
 
@@ -3939,8 +3988,9 @@ pub fn state(number: u32) -> ServiceState {
         s::AFN_SPLIT => Ported { reference: "refs/primeshim/src/filesystem.c:1219 (FNSPLIT_* mask of the parts found)" },
         s::AFN_MERGE => Ported { reference: "refs/primeshim/src/filesystem.c:1291" },
         s::AGETCURDIR => Invented { reference: "refs/primeshim/src/syscall_stubs.c:233 (weak return 0; we write A:\\ and return its length)" },
-        s::FIND_FIRST => Ported { reference: "refs/primeshim/src/filesystem.c:1023 (_wfindfirst: UTF-16 pattern, attrib_mask) and :400-471 (find_context_t; the opaque field +0x00 holds an emulator-side index, never the reference's host DIR*)" },
-        s::FIND_NEXT => Ported { reference: "refs/primeshim/src/filesystem.c:1031 (_wfindnext delegates to _afindnext) and :983 (return 0 on a match, -1 when the directory is exhausted); the context is filled as :955-980 describes — the 8.3 short name generated by :744, the long name in filename_lfn, ATTR_DIR at +0x25" },
+        s::FIND_FIRST => Ported { reference: "refs/primeshim/src/filesystem.c:1023 (_wfindfirst: UTF-16 pattern, attrib_mask) and :400-471 (find_context_t; the opaque field +0x00 holds an emulator-side handle id, never the reference's host DIR* — a stable 1-based id as primeu2's g_next_find_handle mints, refs/primeu2/PrimU/svc_filesystem.cpp:510,651, so _findclose can free a slot without renumbering the survivors)" },
+        s::FIND_NEXT => Ported { reference: "refs/primeshim/src/filesystem.c:1031 (_wfindnext delegates to _afindnext) and :983 (return 0 on a match, -1 when the directory is exhausted); the context is filled as :955-980 describes — the 8.3 short name generated by :744, the long name in filename_lfn, ATTR_DIR at +0x25; the handle resolves by its id, as primeu2's map lookup does (refs/primeu2/PrimU/svc_filesystem.cpp:673-675)" },
+        s::FIND_CLOSE => Ported { reference: "refs/primeshim/src/filesystem.c:1047-1064 (frees the slot the context's opaque word names, memsets the 0x28-byte context, returns 0; -1 only for a NULL ctx) and refs/primeu2/PrimU/svc_filesystem.cpp:803-808 with :745-766 (closes by the same word, zeroes the context's pointer words, returns 0; -1 for a NULL ctx; an unknown id is a no-op 0 in both)" },
         s::OPEN_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1450 (_OpenFile opens the real file and sizes it; the attached workspace VFS is the byte source, and the byte-less built-in table serves only when no workspace is attached)" },
         s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
         s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
