@@ -147,6 +147,9 @@ fn decode_thumb16(pc: u32, i: u32, r: &[u32; 16]) -> Decoded {
             d.hint = format!("{kind} r{rd},r{rn},#{imm5}");
         }
         1 => {
+            // Format 2 (`001 op Rd imm8`) encodes its register in bits 10:8;
+            // the `rd` binding above reads the immediate's low three bits.
+            let rd = ((i >> 8) & 7) as usize;
             let op = (i >> 11) & 3;
             let imm = i & 0xff;
             let name = ["movs", "cmp", "adds", "subs"][op as usize];
@@ -661,7 +664,10 @@ fn decode_arm(pc: u32, ins: u32, r: &[u32; 16]) -> Decoded {
             format!("r{rm},{kind} r{}", (operand2 >> 8) & 0xf)
         };
         d.hint = if no_rn {
-            format!("{name}{sfx}{s_suffix} r{rd},{operand}")
+            // TST/TEQ/CMP/CMN (opc 8..=11) name their one register in Rn;
+            // MOV/MVN (13/15) use Rd.  The Rd field of a test op is SBZ.
+            let reg = if matches!(opc, 8..=11) { rn } else { rd };
+            format!("{name}{sfx}{s_suffix} r{reg},{operand}")
         } else {
             format!("{name}{sfx}{s_suffix} r{rd},r{rn},{operand}")
         };
@@ -2327,5 +2333,30 @@ fn dump_memory(soc: &mut Soc, addr: u32, len: u32) {
         let hexs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
         println!("  0x{a:08x}  {:<48} |{ascii}|  [{region}]", hexs.join(" "));
         a = a.wrapping_add(n as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm_test_ops_print_rn_not_rd() {
+        let r = [0u32; 16];
+        // 0xe3510000: cmp r1, #0 — Rn = r1 (bits 19-16); Rd = 0 is SBZ.
+        // The unfixed formatter printed "cmp r0,#0x0" for this word.
+        assert_eq!(decode_arm(0, 0xe351_0000, &r).hint, "cmp r1,#0x0");
+        // Contrast: cmp r0, #0 really encodes Rn = r0 — same string the bug
+        // printed for the word above, so this assertion alone cannot catch it.
+        assert_eq!(decode_arm(0, 0xe350_0000, &r).hint, "cmp r0,#0x0");
+    }
+
+    #[test]
+    fn thumb_format2_reads_register_from_bits_10_8() {
+        let r = [0u32; 16];
+        // 0x2b10: cmp r3, #0x10 — format 2 (001 op Rd imm8) encodes Rd in
+        // bits 10:8. 0x2b10 & 7 == 0, so the unfixed formatter (which used
+        // the immediate's low three bits) printed "cmp r0,#0x10".
+        assert_eq!(decode_thumb16(0, 0x2b10, &r).hint, "cmp r3,#0x10");
     }
 }
