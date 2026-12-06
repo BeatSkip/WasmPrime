@@ -12,6 +12,7 @@ comes from. Both dump files were produced by the CLI on `firmware/armfir-2025-15
 | `2026-12-06-p3-lcd-research-notes.md` | the P3 pre-plan research: LCD pane layout (one contiguous guest allocation per pane, LCD_MAGIC 0x14 at +0x100, pixels at +0x114), the SetSupportDoubleLCD flag, and the headless pixel-path test plan |
 | `2026-12-06-research-agenda-part1.md` | Part 1 of the P4–P7 research-agenda investigation: ground-truth `OSCreateThread` ABI & 4 worker threads (+ `SWP` CPU decode blocker), post-wait producer-consumer graph (`GetEvent` worker `0x30607094` → `OSSetEvent` `0x341c20f0`), 100M-step bus/RAM audit, and native 10⁸-step benchmark (4.15 s / 24.1 MIPS) |
 | `2026-12-06-research-agenda-part2.md` | Part 2 of the P4–P7 research-agenda investigation: `HPPrime_OS.img` 86-part G2 (i.MX6ULL Cortex-A7) container & exact 47-step `LeftImage` root causes, `HPPrime.exe` / `SDKLIB.DLL` `Derived` workflow, runtime-arg & `refs/` mapping for all 14 `Unimplemented` services, and wasm 10⁸-step benchmark (4.80 s / 20.9 MIPS vs 4.03 s native) |
+| `2026-12-06-p2-time-delivery.md` | the close-of-P2 boot measurement (2026-12-06, strict 10M-step `--hle-report` run and companions): the ticking timer (armed at step 81,808), 760 delivered callbacks at exact step boundaries, the never-resolved event wait as a reported block, the gate-line move to 22 ported / 9 invented, and the pins P2 re-baselined |
 
 Neither dump file is imported by anything. Add a date and the command that
 produced any new dump here rather than in a crate root.

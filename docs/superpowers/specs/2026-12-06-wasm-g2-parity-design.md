@@ -35,29 +35,32 @@ interpreter is done. The remaining work is a contract to be reimplemented, teste
 
 ## 2. What the machine does today
 
-Measured after P1 (2026-12-06) with the in-tree CLI on
+Measured after P2 (2026-12-06) with the in-tree CLI on
 `firmware/armfir-2025-15270.elf`, **strict** (no `--lenient`), bare boot (no
-workspace attached, default feed). The numbers come from
+workspace attached, default feed, timer ratio 80). The numbers come from
 `cargo run --offline --release -q -p prime-cli -- firmware/armfir-2025-15270.elf --steps 10000000 --hle-report`
 and its companion budgets below; the full record, including the run
-configuration and the census, is
-`docs/evidence/2026-12-06-boot-after-p1.md`:
+configuration, the census and the re-baselined pins, is
+`docs/evidence/2026-12-06-p2-time-delivery.md`:
 
 | signal | value |
 | --- | --- |
-| instructions at 10,000,000 steps | 10,000,000 executed, **0 undecoded**, **0 wrong-state**, no fault (pc `0x307ffabc`) |
-| where it ends | the OS's event-wait retry: `OSWaitForEvent` answers `WAIT_TIMEOUT` at once and the loop re-polls the timer; past 2M steps every service call is one `OSEnterCriticalSection` + `OSWaitForEvent` + `OSLeaveCriticalSection` round trip (2,339 of each in the 2M..4M window) |
-| services in 10M steps | 33,817 retired, **41 distinct**; busiest `OSEnterCriticalSection` (0x10013) ×10,824 = **32%**; `__wfindnext` (0x10271) **0 calls — out of the reached set** |
-| first service newly reachable | `__wremove` (0x10274), first at pc `0x307fda24` — with `DeviceIoControl`, `CloseHandle` and `OSWaitForEvent`, the three others the pre-P1 boot never reached |
-| MMIO | **3 distinct unmapped addresses**, all PrimeShim's `TIMER_REGISTER_BASE` block (`0x51000008`, `0x5100003c`, `0x51000040`), read 64,926 times — the `0x34600000` sweep (12,330 reads at the pre-P1 4M baseline) is gone |
-| device writes | `0x51000008 = 0x0060_0000` then `0x0050_0000`, `0x5100003c = 0xa2` — the timer block, written and then polled forever, never read back as time |
-| gate line (`--hle-report`) | parity gate: **41 reached, 10 unimplemented, 19 ported, 12 invented, 0 derived** |
-| wasm | 20.70 MIPS over 10,000,000-instruction boots (483 ms/boot), same pc, service and MMIO counts as the CLI (`node web/verify.mjs --steps=1000000 --chunks=10`, 2026-12-06) |
+| instructions at 10,000,000 steps | 10,000,000 executed, **0 undecoded**, no fault (pc `0x306116a4`, inside the firmware's race-free TCNTO4 reader at `0x306116a0`) |
+| time | the timer block ticks by executed instructions: the firmware arms it at **step 81,808**, so ticks = (steps − 81,808) ÷ 80 — **123,977 ticks at 10M**; the deadline ISR is delivered as an ordinary call at exact step boundaries, **760 deliveries** (one per 13,040-step cycle, first at step 94,849), **0 suppressed**, the OS tick global advancing by exactly 10 per delivery |
+| where it ends | still the OS's event-wait retry, now an honestly **reported block**: the boot's event `0x341c20f0`, waited on from step 760,425 (waiter pc `0x307fbd5c`), **7,798 timeout waits at 10M and never set** — the run ends on the budget while blocked |
+| services in 10M steps | 25,519 retired, **41 distinct** — the same reached set as P1; busiest `OSEnterCriticalSection` (0x10013) ×7,805 = **31%**; `InterruptDone` ×761 = deliveries + 1 (the ISR's per-delivery call, ×1 at P1) |
+| MMIO | **0 distinct unmapped addresses** — the timer block (`0x51000008`, `0x5100003c`, `0x51000040`) is mapped device traffic, read 50,047 times and now read back as time |
+| device writes | `0x51000008 = 0x0060_0000` then `0x0050_0000`, `0x5100003c = 0xa2` — the timer config, the block the poll now reads a live counter from |
+| gate line (`--hle-report`) | parity gate: **41 reached, 10 unimplemented, 22 ported, 9 invented, 0 derived** (P1: 19/12 — the three `INTERRUPT_*` entries moved Invented → Ported, P2 Task 3) |
+| wasm | same pc, service, MMIO **and timer counts** as the CLI (`node web/verify.mjs --steps=1000000 --chunks=10`, 2026-12-06: 123,977 ticks, 760 delivered, same 50,047/3 MMIO); `verify.mjs` pins the native delivery constant **N = 147 at the same 2M budget** in both (`tests/callback.rs::native_delivery_count_at_two_million`) |
 
-Read plainly: the directory enumeration terminates now, and the boot walks on
-to the OS's own idle path — waiting on an event that is never set and polling a
-clock that never ticks. Decode is not the wall, and neither is the filesystem
-any more: the next wall is time & delivery (P2).
+Read plainly: the clock ticks and the callback lands on the exact step in
+native and wasm alike — but the boot still waits on its never-set event, and
+the blocked-wait report now says so instead of a step budget hiding it. Decode
+is not the wall, the filesystem is not the wall, and time is not the wall any
+more: the next wall is display (P3), whose entry point (`GetActiveLCD`) is
+unimplemented, with the ISR's deadline handlers running but posting no event
+this boot waits on within 10M steps.
 
 ## 3. Goals
 
@@ -355,17 +358,20 @@ then beat it, same tests.
   how `SetSupportDoubleLCD` is honoured.
 - The `cmp` disassembly discrepancy in the CLI (`0xe3510000` printed as `cmp r0,#0`;
   `web/disasm.js` gets it right): fix in `prime-cli`'s formatter, with a test.
+  **Done** — `239db9a` fixed the CLI formatter (ARM test ops name Rn, `cmp r1,#0`; pinned
+  by `arm_test_ops_print_rn_not_rd`) and `45c5581` fixed the Thumb format-2 mnemonic in
+  `web/disasm.js`; `thumb_format2_reads_register_from_bits_10_8` pins the CLI side.
 
-## Appendix — services reached after P1
+## Appendix — services reached after P2
 
 Census at 10M steps, strict, bare boot, 2026-12-06 — 41 distinct, gate line
-41 reached / 10 unimplemented / 19 ported / 12 invented / 0 derived. States and
-the full table: `docs/evidence/2026-12-06-boot-after-p1.md`.
+41 reached / 10 unimplemented / 22 ported / 9 invented / 0 derived. States and
+the full table: `docs/evidence/2026-12-06-p2-time-delivery.md`.
 
 ```
-0x10013 OSEnterCriticalSection x10824   0x10286 _LoadLibraryA x1          0x1004c SetSystemVariable x2
-0x10014 OSLeaveCriticalSection x10824   0x10287 _GetModuleFileNameA x1    0x1002f SetAutoPowerOff x1
-0x1000e OSWaitForEvent x10818           0x10293 _FindResourceW x1         0x1008d GetActiveLCD x3
+0x10013 OSEnterCriticalSection x7805    0x10286 _LoadLibraryA x1          0x1004c SetSystemVariable x2
+0x10014 OSLeaveCriticalSection x7805    0x10287 _GetModuleFileNameA x1    0x1002f SetAutoPowerOff x1
+0x1000e OSWaitForEvent x7798            0x10293 _FindResourceW x1         0x1008d GetActiveLCD x3
 0x10037 lmalloc x709                    0x100ef _CloseFile x1              0x10111 _GetPrivateProfileString x1
 0x1003a _lfree x229                     0x10297 _FreeLibrary x1           0x10112 _WritePrivateProfileString x3
 0x10277 _wmkdir x185                    0x102cb GetApplicationHeadInfoA x1 0x102a7 CreateFile x3
@@ -374,14 +380,18 @@ the full table: `docs/evidence/2026-12-06-boot-after-p1.md`.
 0x10274 __wremove x22                   0x100c6 _afnmerge x1             0x10119 GetCurrentPathA x1
 0x10270 _wfindfirst x23                 0x10012 OSInitCriticalSection x3   0x1011a ProgramIsRunningA x3
 0x10279 _wchdir x3                      0x1000d OSCreateEvent x2           0x1001e InterruptInitialize x1
-0x102a1 WriteComDebugMsg x2             0x10020 InterruptDisable x1        0x10021 InterruptDone x1
+0x102a1 WriteComDebugMsg x2             0x10020 InterruptDisable x1        0x10021 InterruptDone x761
 0x10000 OSCreateThread x1               0x10029 LCDOn x1                   0x100a5 GetSysTime x1
                                         0x100c1 GetMasterIDInfo x1         0x100ec _OpenFile x2
 ```
 
-`__wfindnext` (0x10271) is absent: 0 calls in 10M steps. The pre-P1 census it
-replaced (38 distinct, `__wfindnext` ×2,053 = 82% at 2M) is preserved as the
-baseline column of `docs/evidence/2026-12-06-boot-after-p1.md`.
+The reached set is P1's unchanged 41 — no service entered or left it; what
+moved is the mix (`InterruptDone` ×1 → ×761, the ISR's per-delivery call) and
+the provenance (`InterruptInitialize`/`InterruptDisable`/`InterruptDone`
+Invented → Ported, P2 Task 3). `__wfindnext` (0x10271) stays absent: 0 calls.
+The P1 census it replaced (same 41, `OSWaitForEvent` ×10,818 at 10M, gate
+19 ported / 12 invented) is preserved as
+`docs/evidence/2026-12-06-boot-after-p1.md`.
 
 Commands behind the numbers in §2:
 
@@ -389,7 +399,7 @@ Commands behind the numbers in §2:
 cargo run --offline --release -q -p prime-cli -- \
   firmware/armfir-2025-15270.elf --steps 10000000 --hle-report
 ./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 4000000 --hle-report
-node web/verify.mjs --steps=1000000 --chunks=10    # wasm reproduces the CLI pc/service/MMIO counts at 10M
+node web/verify.mjs --steps=1000000 --chunks=10    # wasm reproduces the CLI pc/service/MMIO/timer counts at 10M
 node web/page-check.mjs
 ```
 

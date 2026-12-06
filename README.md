@@ -20,17 +20,21 @@ tools/              build helpers
 ## What runs today
 
 `firmware/armfir-2025-15270.elf` boots, executes 10,000,000 instructions with
-**zero undecoded words**, zero wrong-state instructions and no fault — and the
-directory scan that used to own 82% of its service calls is gone: `__wfindnext`
-is no longer called at all. The boot now walks into the OS's own idle path and
-stops only because the step budget runs out: an event-wait retry
-(`OSWaitForEvent` answers its timeout at once) polling the timer block at
-`0x51000000`, waiting on a clock that never ticks. Measured strict (no
-`--lenient`), bare boot, on 2026-12-06 with the command below: 33,817 service
-calls across 41 distinct services, busiest `OSEnterCriticalSection` at 32%,
-gate line 41 reached / 10 unimplemented / 19 ported / 12 invented / 0 derived.
-The full record is `docs/evidence/2026-12-06-boot-after-p1.md`; the missing
-piece is time & delivery (P2), and `docs/` holds the design and the plan.
+**zero undecoded words** and no fault — and the timer block at `0x51000000`
+now ticks by executed instructions and delivers the firmware's interrupt
+callback as an ordinary call at exact step boundaries: the firmware arms it at
+step 81,808, and at 10M steps the boot has seen 123,977 ticks and 760 delivered
+callbacks (one per 13,040-step cycle, zero suppressed), the OS tick global
+advancing by exactly 10 per delivery. The boot still ends in the OS's
+event-wait retry — but the wait is now a *reported block* (the boot's own
+event, 7,798 timeout waits from step 760,425, never set) instead of a budget
+burn. Measured strict (no `--lenient`), bare boot, on 2026-12-06 with the
+command below: 25,519 service calls across 41 distinct services — the same
+set P1 closed with, with `InterruptDone` now the ISR's per-delivery call
+(×761) — busiest `OSEnterCriticalSection` at 31%, gate line 41 reached / 10
+unimplemented / 22 ported / 9 invented / 0 derived. The full record is
+`docs/evidence/2026-12-06-p2-time-delivery.md`; the missing piece is display
+(P3), and `docs/` holds the design and the plan.
 
 ```sh
 cargo build --offline --release          # crates + CLI
