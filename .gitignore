@@ -20,6 +20,3 @@ analysis/apk/classes.dex
 Thumbs.db
 .idea/
 .vscode/
-
-# large firmware image: hashed in firmware/SHA256SUMS, see firmware/README.md
-firmware/HPPrime_OS.img
