@@ -69,12 +69,14 @@
 //! * stack depth/health (a frame that ran off the stack shows up as `pc` being
 //!   popped from an unwritten slot).
 
-use prime_core::feed::{image_fingerprint, Feed, FEED_VERSION, WORKSPACE_FNV};
+use prime_core::feed::{image_fingerprint, Feed, FEED_VERSION};
 use prime_core::soc::{FaultSnapshot, StopReason};
+use prime_core::vfs::Vfs;
 use prime_core::{Fault, Soc};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::path::Path;
 
 // ---------------------------------------------------------------------------
 // Minimal decoder: enough to say what an instruction *is* in the fault report.
@@ -1722,14 +1724,10 @@ fn main() {
     // Recorded input, not a switch on the emulator: `--feed` replays a recorded
     // machine identity and `--feed-write` records the one this run used. Both
     // are no-ops without the flag, so an unflagged run prints exactly what it
-    // always did. The workspace half of the check is the pinned fingerprint of
-    // the committed `workspace/` tree, which is the same value the loader
-    // computes from the tree, so a feed recorded against other disk contents is
-    // refused before boot instead of replayed against the wrong disk.
+    // always did and loads nothing.
     let mut feed = Feed::default_for_boot();
     feed.image_fnv = image_fingerprint(&image);
     feed.steps = max_steps;
-    let expected_workspace = WORKSPACE_FNV;
     if let Some(p) = &feed_path {
         let text = match fs::read_to_string(p) {
             Ok(text) => text,
@@ -1738,7 +1736,20 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        match Feed::decode_checked(&text, expected_workspace) {
+        // The workspace half of the check is the *loaded* tree, hashed by the
+        // one FNV both sides share, so a feed recorded against other disk
+        // contents is refused before boot instead of replayed against the wrong
+        // disk (review focus 5). Walking the host tree is this harness's job;
+        // prime-core never does it while the machine runs.
+        let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace");
+        let workspace_fnv = match Vfs::from_dir(&workspace_dir) {
+            Ok(vfs) => vfs.fingerprint(),
+            Err(err) => {
+                eprintln!("cannot load workspace {}: {err}", workspace_dir.display());
+                std::process::exit(2);
+            }
+        };
+        match Feed::decode_checked(&text, workspace_fnv) {
             Ok(recorded) => feed = recorded,
             Err(err) => {
                 eprintln!("feed refused: {err}");

@@ -10,6 +10,7 @@ crates/prime-cli    prime-run: headless runs, wall reports, evidence
 crates/prime-wasm   the WebAssembly ABI the page uses
 web/                the page: skin, LCD canvas, CPU/Wall/MMIO panels, headless checks
 firmware/           the firmware images and their hashes (see firmware/README.md)
+workspace/          Disk A:/C: tree the guest enumerates (see workspace/README.md)
 refs/               reference implementations, cloned and pinned (see refs/README.md)
 analysis/           shipped-artifact evidence for the APK and the Virtual Calculator
 docs/               evidence dumps, design specs and implementation plans
