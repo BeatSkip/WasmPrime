@@ -1,8 +1,10 @@
 # HP Prime G2 — web demo
 
 The real firmware, the real ARM interpreter, in a browser. Nothing here fakes
-calculator output: the LCD either shows a RAM window you pointed it at, or an
-explicit emulator-status panel.
+calculator output: the LCD canvas shows the OS's own framebuffer — the pane
+`GetActiveLCD` hands the firmware, blitted through the additive `BGRA8888`
+format with no guessed address in the chain — with the probe and RAM scan
+still available for diagnosis.
 
 - `index.html` — the page: official Virtual Calculator skin, LCD canvas, CPU /
   Wall / MMIO / memory panels, key matrix, framebuffer probe, RAM scan.
@@ -221,7 +223,7 @@ of the status panel's redraw guard: it pauses a demonstrably live machine,
 asserts unchanged status lines produce no upload, then changes the content
 (one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (35 checks, both containers pass): plain
+What `verify.mjs` checks (37 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
 RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
