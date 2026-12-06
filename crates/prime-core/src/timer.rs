@@ -77,6 +77,18 @@ pub const DEFAULT_STEPS_PER_TICK: u32 = 80;
 /// `docs/evidence/2026-12-06-p2-timer-research-notes.md` §1.2).
 pub const TIMER_IRQ: u32 = 14;
 
+/// The sentinel return address a delivered callback's `r14` carries.
+///
+/// A step whose entry pc equals this pops the saved machine context and
+/// executes the interrupted instruction as its own step — the ordinary-call
+/// contract (spec §8.4; the reference's `timer_expiration_handler` is a
+/// plain C call, `refs/primeshim/src/timer.c:53-56`, whose single-CPU
+/// adaptation needs a return path the firmware never wrote). The value sits
+/// far outside the guest's address space, so the only way this pc appears is
+/// the delivery site itself: a firmware branch here would fault
+/// `LeftImage`, never silently decode.
+pub const TIMER_CALLBACK_RETURN: u32 = 0xFFFF_0000;
+
 /// The timer4 register block: verbatim register storage plus the
 /// deterministic counter state behind it.
 pub struct TimerBlock {
