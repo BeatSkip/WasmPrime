@@ -293,14 +293,28 @@ if (query.includes('fb=')) {
 } else {
   check('status placeholder names the panel as non-output',
     lcd.texts.some((line) => line.includes('not calculator output')), lcd.texts[0] || '');
-  // The re-baselined core runs past the old wall instead of faulting, so the
-  // machine may still be live here. The guard this exercises — same status
-  // lines mean no upload — is only observable on a still machine: pause first.
-  if (!stopped) getElementById('run').dispatch('click');
+  // Review ruling: "not redrawn when nothing changed" is only half of the
+  // drawStatusPanel guard, and half a guard is structurally vacuous — a panel
+  // that never draws at all would pass it. Prove both edges, on a machine that
+  // is demonstrably live first: unchanged lines mean no upload, changed lines
+  // (one step, or a re-boot when the machine already faulted) mean an upload.
+  const instrText = () => Number(text('instr').replace(/,/g, ''));
+  if (!stopped) {
+    const beforePause = instrText();
+    for (let i = 0; i < 20 && instrText() === beforePause; i += 1) frame();
+    check('machine is live before the pause', instrText() > beforePause,
+      `${beforePause.toLocaleString()} -> ${instrText().toLocaleString()}`);
+    getElementById('run').dispatch('click');
+  }
   const uploadsBefore = lcd.uploads;
   for (let i = 0; i < 10; i += 1) frame();
   check('status panel is not redrawn when nothing changed', lcd.uploads === uploadsBefore,
     `${lcd.uploads - uploadsBefore} extra upload(s)`);
+  if (stopped) getElementById('reset').dispatch('click');
+  else getElementById('step').dispatch('click');
+  frame();
+  check('status panel redraws when the content changes', lcd.uploads > uploadsBefore,
+    `${lcd.uploads - uploadsBefore} upload(s) after the change`);
 }
 
 // Pause/resume and scan buttons must not throw.

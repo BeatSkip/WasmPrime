@@ -73,7 +73,9 @@ execution:
 | registers | `prime_reg(0..15)`, 4×4 dump with sp/lr/pc aliases; `*` marks a register equal to pc, and a note says whether sp is inside DRAM |
 
 Frozen decoder baseline (cpu.rs `67582eb2…`), measured with
-`node verify.mjs` — the wasm reproduces the CLI at this build:
+`node verify.mjs` — kept as the record of the pre-P1 freeze, the last build
+that faulted; the re-baselined boot runs past this wall (see the measured
+table and the freeze pin below). The wasm reproduced the CLI at this build:
 
 ```
 35,654 instructions · left image at pc=0x00000000
@@ -161,9 +163,9 @@ reports `changed` — i.e. when the emulator advanced or the probe changed. A
 paused machine repaints nothing.
 
 **The address is a guess until the OS writes it.** There is nothing to show
-yet: `armfir.elf` still stops before display init (the current build leaves the
-image on a taken conditional branch — see the Wall snapshot in Verification),
-so no LCD buffer is ever touched. The page therefore draws the status panel
+yet: `armfir.elf` runs to its step budget with no fault but never reaches
+display init (`GetActiveLCD` is unimplemented — P3), so no LCD buffer is ever
+touched. The page therefore draws the status panel
 instead of inventing pixels, and the framebuffer badge says "raw RAM window …
 unverified".
 
@@ -204,8 +206,8 @@ node page-check.mjs --fb=0x30602000 --format=rgba
 node page-check.mjs --fw=img --fb=0x80002000
 ```
 
-`verify.mjs` also checks the decoder against 11 known words (including the
-current wall's `0xe8bd8010` → `pop {r4,r15}`) so the page cannot start
+`verify.mjs` also checks the decoder against 13 known words (including
+`0xe8bd8010` → `pop {r4,r15}`) so the page cannot start
 mislabeling encodings.
 
 `page-check.mjs` is a harness, not a browser: it stubs `document`, the canvas
@@ -214,67 +216,71 @@ imports the real `app.js` and drives frames. It asserts boot, the skin's 51 key
 hitboxes, the Run loop executing instructions and reporting wall evidence, the
 16-register dump (`r13/sp`/`r14/lr`/`r15/pc` aliases, sp placement note), the
 one-sentence status line, key capture, LCD uploads, and — with the probe on —
-that a stopped machine repaints nothing.
+that a stopped machine repaints nothing. Without the probe it proves both edges
+of the status panel's redraw guard: it pauses a demonstrably live machine,
+asserts unchanged status lines produce no upload, then changes the content
+(one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (29 assertions, both containers pass): plain
+What `verify.mjs` checks (31 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
-RAM mapping, the lenient skip log, RGB565 and RGBA blits, the "identical frame
+RAM mapping, the lenient skip log, the service census over `prime_hle_*`
+(non-empty on the ELF; honestly empty on the update image, which faults in its
+loader before any service call), RGB565 and RGBA blits, the "identical frame
 does not bump the version" contract, out-of-range rejection, key matrix
 transitions, the scan snapshot, a scan diff self-test (it pokes RAM directly —
 explicitly labelled, not firmware activity), every `$('id')` in `app.js` existing
 in `index.html`, every referenced asset existing, and the `?elf=` / `?img=` /
 `?fw=` switch.
 
-Measured on 2026-12-05, node v26.12.1, rustc 1.100.0, wasm32-unknown-unknown
-release build:
+Measured on 2026-12-06, node v26.12.1, rustc 1.100.0, wasm32-unknown-unknown
+release build (the freeze-pinned artifact below; the CLI-side record with the
+commands and the census is `docs/evidence/2026-12-06-boot-after-p1.md`):
 
 | measurement | value |
 | --- | --- |
-| `armfir.elf` instruction count | **35,654**, then `pc=0x00000000`, fault "left image" |
-| wall detail | `blx r2` at `0x30601972` (T, `0x4790`) with `r2=0` from `ldr r2,[sp,#40]` at `0x30601968` |
-| registers at the wall | `sp 0x345fefd8`, `lr 0x30601975`, `cpsr 0x400000d3` |
+| `armfir.elf` instruction count | **8,000,000** (verify's 40×200,000-chunk budget), **no fault** — the run ends on the chunk budget, pc `0x30679d0c` |
+| wall detail | none — the last instruction at the budget stop is `ldr r0,[r4,#28]` at `0x30679d08`; the boot is in the OS's event-wait retry, polling the timer block |
+| registers at the budget stop | `sp 0x345fef68`, `lr 0x306925f8`, `cpsr 0x200000d3` |
 | undecoded words | 0 on the ELF baseline (5 on the update image) |
-| `armfir.elf` MMIO | 0 reads / 0 writes at this point (services still in flight) |
+| `armfir.elf` MMIO | 50,890 reads / 3 writes at 8M steps — the timer-block poll (3 distinct addresses: `0x51000008`, `0x5100003c`, `0x51000040`) |
 | `HPPrime_OS.img` | 47 instructions, `pc=0x8136389c`, 5 skipped words, 0 reads / 1 write |
-| throughput | ≈22.5 MIPS of counted instructions over 25 boots (1.59 ms/boot) |
-| RGB565 320×240 → RGBA blit | **0.52 ms/frame** (~1,900 fps of headroom) |
-| wasm artifact | 117,741 B |
+| throughput | **18.82 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 425.12 ms/boot) |
+| RGB565 320×240 → RGBA blit | **0.584 ms/frame** (~1,700 fps of headroom) |
+| wasm artifact | 193,789 B |
 
 ### Freeze pin
 
-`web/prime_wasm.wasm` is the build of the current tree (service census exports
-included), wasm sha256
-`33381e0e48a7a0ca6c98c322bae90f708cbc829a70295df16dec85c8653c88e2` (171,881 B).
-This is the deliberate re-baseline the design's §6 allows: the previous pin —
-sha256 `077e615e…`, the declared-frozen `cpu.rs` `67582eb2…` that stopped after
-35,654 instructions at the `blx r2` wall with `r2=0` — is superseded, because
-the tree it froze from no longer exists.
+`web/prime_wasm.wasm` is the build of the current tree (feed, workspace VFS,
+find/file services, census exports included), wasm sha256
+`bbe0860fa2ccefa948b164af288e27c4e4cd289982971e8128adf9c75d233193`
+(193,789 B). This is the deliberate post-P1 re-baseline the design's §6
+allows: the previous pins — `33381e0e…` (171,881 B, P0's census exports, the
+tree that first ran the full 4M budget) and, before it, `077e615e…` (the
+declared-frozen `cpu.rs` `67582eb2…` that stopped after 35,654 instructions at
+the `blx r2` wall) — are superseded, because the boots they froze no longer
+happen.
 
-The new artifact reproduces the native CLI on the ELF target, strict (no
-`--lenient`): the 4,000,000-step budget is reached with no fault, 12,330 MMIO
-reads / 3 writes, an empty skip list, and the service census exposed over
-`prime_hle_*` (38 reached numbers at 2M steps; the parity gate line is printed
-by `prime-run --hle-report`). `node verify.mjs` is 31/31 and
-`node page-check.mjs` passes against this artifact.
+The new artifact reproduces the native CLI on the ELF target exactly,
+including the P1 close measurement: `node web/verify.mjs
+--steps=1000000 --chunks=10` (2026-12-06) runs the same 10,000,000
+instructions with no fault at the same pc `0x307ffabc`, the same 64,926 MMIO
+reads / 3 writes, and the same 41-row service census as
+`prime-run --steps 10000000 --hle-report`. `node verify.mjs` is 31/31 on both
+containers and `node page-check.mjs` passes against this artifact.
 
-The measured table above still describes the pre-re-baseline freeze (35,654
-instructions, wall `blx r2`, 0/0 MMIO); the filesystem workstream re-measures
-and rewrites it once the boot scan terminates.
+One caveat stays: `prime-core` is being extended in parallel, so the
+instruction count moves between builds; what is stable is that the wasm
+reproduces the native CLI **exactly** at each measurement (same count, same
+skipped words, same MMIO totals). The old "a short run cannot measure
+steady-state throughput" caveat is resolved by the re-baseline itself — the
+measured table's throughput row is now counted over 8,000,000-instruction
+boots.
 
-Two caveats about those numbers. First, `prime-core` is being extended in
-parallel, so the instruction count moves between builds; what is stable is that
-the wasm reproduces the native CLI **exactly** at each measurement (same count,
-same skipped words, same MMIO totals). Second, a run of a few hundred
-instructions cannot measure steady-state interpreter throughput — most of the per-boot time is
-load/HLE setup, not instruction dispatch. Re-measure once the firmware runs for
-millions of instructions; the 60 fps blit budget above is the part that is
-already meaningful.
-
-The instruction count and the skipped word match the native CLI:
+The instruction count, pc, MMIO totals and census match the native CLI:
 
 ```sh
 cargo run --offline --release -q -p prime-cli -- \
-  "firmware/armfir-2025-15270.elf" --steps 4000000 --hle-report
+  "firmware/armfir-2025-15270.elf" --steps 10000000 --hle-report
 ```
 
 ## ABI surface used by the page
@@ -299,10 +305,12 @@ The full contract lives in `crates/prime-wasm/src/lib.rs`.
 
 ## Known limits (unchanged by this page)
 
-- The firmware still halts before LCD init. On the frozen ELF baseline the wall
-  is `blx r2` with `r2=0`; MMIO traffic is 0/0 there, so the peripheral map
-  panel is empty. Whatever the build, the page lists any touch by address and
-  accessing pc.
+- The firmware runs to its step budget with no fault, but it never reaches LCD
+  init (`GetActiveLCD` is unimplemented — P3), so no framebuffer is ever
+  written and the page keeps drawing the status panel. The peripheral map is
+  no longer empty: after P1 the boot polls PrimeShim's timer block
+  (`0x51000008`, `0x5100003c`, `0x51000040`) waiting on a clock that never
+  ticks (P2), and the page lists every touch by address and accessing pc.
 - No interrupt controller, timer, or keypad controller model; the page labels
   those gaps instead of papering over them.
 - `HPPrime_OS.img` does not execute past its loader yet; `armfir.elf` is the

@@ -27,6 +27,7 @@ fn the_gate_counts_the_wall_we_measured() {
     let Some(mut soc) = boot() else { return };
     soc.run(2_000_000);
     let g = svc::gate();
-    assert_eq!(g.reached, 38, "38 distinct services at 2M steps (see spec §2)");
-    assert!(g.unimplemented >= 1, "__wfindnext is still unimplemented at this point");
+    assert_eq!(g.reached, 41, "41 distinct services at 2M steps (see spec §2)");
+    assert_eq!(g.unimplemented, 10,
+        "the P2 wall list: __wfopen/__wremove/_wchdir, the profile strings, SetSystemVariable/SetAutoPowerOff, GetActiveLCD, DeviceIoControl, CloseHandle");
 }

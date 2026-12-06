@@ -35,21 +35,29 @@ interpreter is done. The remaining work is a contract to be reimplemented, teste
 
 ## 2. What the machine does today
 
-Measured in this session with the in-tree CLI on `firmware/armfir-2025-15270.elf`
-(`--lenient`):
+Measured after P1 (2026-12-06) with the in-tree CLI on
+`firmware/armfir-2025-15270.elf`, **strict** (no `--lenient`), bare boot (no
+workspace attached, default feed). The numbers come from
+`cargo run --offline --release -q -p prime-cli -- firmware/armfir-2025-15270.elf --steps 10000000 --hle-report`
+and its companion budgets below; the full record, including the run
+configuration and the census, is
+`docs/evidence/2026-12-06-boot-after-p1.md`:
 
 | signal | value |
 | --- | --- |
-| instructions at 4,000,000 steps | 4,000,000 executed, **0 undecoded**, **0 wrong-state** |
-| where it ends | a 12-instruction loop around `0x30699b2c`; pc `0x30699b48` |
-| services in 2M steps | 2,507 retired, 38 distinct; `__wfindnext` (0x10271) **2,053 = 82%** |
-| other services reached | `lmalloc`, `_lfree`, `OpenFile`, `CloseFile`, `GetCurrentPathA`, `ProgramIsRunningA`, `LoadLibraryA`, `GetModuleFileNameA`, `FindResourceW`, `FreeLibrary`, `WriteComDebugMsg`, `GetApplicationHeadInfoA`, `wmkdir`, critical-section enter/leave |
-| MMIO | 12,330 distinct unmapped addresses; one linear read sweep from `0x34600000` (exactly 4 MB past the 64 MB DRAM end), all from pc `0x3069a094` |
-| device writes | `0x51000008 = 0x0060_0000` then `0x0050_0000`, `0x5100003c = 0xa2` — PrimeShim's `TIMER_REGISTER_BASE` block, written but never read back as time |
-| wasm | 16.38 MIPS over 8,000,000-instruction boots (488 ms/boot), same service and MMIO counts as the CLI |
+| instructions at 10,000,000 steps | 10,000,000 executed, **0 undecoded**, **0 wrong-state**, no fault (pc `0x307ffabc`) |
+| where it ends | the OS's event-wait retry: `OSWaitForEvent` answers `WAIT_TIMEOUT` at once and the loop re-polls the timer; past 2M steps every service call is one `OSEnterCriticalSection` + `OSWaitForEvent` + `OSLeaveCriticalSection` round trip (2,339 of each in the 2M..4M window) |
+| services in 10M steps | 33,817 retired, **41 distinct**; busiest `OSEnterCriticalSection` (0x10013) ×10,824 = **32%**; `__wfindnext` (0x10271) **0 calls — out of the reached set** |
+| first service newly reachable | `__wremove` (0x10274), first at pc `0x307fda24` — with `DeviceIoControl`, `CloseHandle` and `OSWaitForEvent`, the three others the pre-P1 boot never reached |
+| MMIO | **3 distinct unmapped addresses**, all PrimeShim's `TIMER_REGISTER_BASE` block (`0x51000008`, `0x5100003c`, `0x51000040`), read 64,926 times — the `0x34600000` sweep (12,330 reads at the pre-P1 4M baseline) is gone |
+| device writes | `0x51000008 = 0x0060_0000` then `0x0050_0000`, `0x5100003c = 0xa2` — the timer block, written and then polled forever, never read back as time |
+| gate line (`--hle-report`) | parity gate: **41 reached, 10 unimplemented, 19 ported, 12 invented, 0 derived** |
+| wasm | 20.70 MIPS over 10,000,000-instruction boots (483 ms/boot), same pc, service and MMIO counts as the CLI (`node web/verify.mjs --steps=1000000 --chunks=10`, 2026-12-06) |
 
-Read plainly: the OS is enumerating a directory that never ends, waiting on a clock
-that never ticks, and reaching display code it cannot yet see. Decode is not the wall.
+Read plainly: the directory enumeration terminates now, and the boot walks on
+to the OS's own idle path — waiting on an event that is never set and polling a
+clock that never ticks. Decode is not the wall, and neither is the filesystem
+any more: the next wall is time & delivery (P2).
 
 ## 3. Goals
 
@@ -101,9 +109,11 @@ What would make this a failure even if the page looked right:
   behaviour and theirs is recorded, never patched away in the clone.
 - The core owns no wall clock and no host I/O: time advances by executed instructions
   and every host interaction crosses an explicit ABI.
-- The frozen wasm artifact (`web/prime_wasm.wasm`, sha256 `077e615e…`) stays as
-  published until a phase re-baselines it deliberately, updating `web/README.md` in the
-  same commit.
+- The frozen wasm artifact (`web/prime_wasm.wasm`, git-ignored; the current pin
+  is sha256 `bbe0860f…`, 193,789 B) is re-baselined only deliberately, by a
+  phase that rebuilds it with `tools/build-web.sh` and updates the pin in
+  `web/README.md`'s "Freeze pin" section in the same commit (P0's census and
+  Task 9's post-P1 re-baseline each did exactly that).
 - Repository holds text, the 7.85 MB ELF and the committed `workspace/` Disk A/C tree;
   installers, the update image and extracted shared objects stay ignored and hashed
   (`firmware/SHA256SUMS`).
@@ -346,22 +356,40 @@ then beat it, same tests.
 - The `cmp` disassembly discrepancy in the CLI (`0xe3510000` printed as `cmp r0,#0`;
   `web/disasm.js` gets it right): fix in `prime-cli`'s formatter, with a test.
 
-## Appendix — services reached at the current wall
+## Appendix — services reached after P1
+
+Census at 10M steps, strict, bare boot, 2026-12-06 — 41 distinct, gate line
+41 reached / 10 unimplemented / 19 ported / 12 invented / 0 derived. States and
+the full table: `docs/evidence/2026-12-06-boot-after-p1.md`.
 
 ```
-0x10271 __wfindnext         2053   0x1011a ProgramIsRunningA      0x10293 FindResourceW
-0x10037 lmalloc               379   0x10013 OSEnterCriticalSection 0x10297 FreeLibrary
-0x1003a _lfree                  7   0x10014 OSLeaveCriticalSection 0x102a1 WriteComDebugMsg
-0x10277 _wmkdir                 7   0x100ec OpenFile               0x102cb GetApplicationHeadInfoA
-0x10013/0x10014                 6   0x100ef CloseFile              0x10119 GetCurrentPathA
-0x10286 LoadLibraryA                0x10287 GetModuleFileNameA
+0x10013 OSEnterCriticalSection x10824   0x10286 _LoadLibraryA x1          0x1004c SetSystemVariable x2
+0x10014 OSLeaveCriticalSection x10824   0x10287 _GetModuleFileNameA x1    0x1002f SetAutoPowerOff x1
+0x1000e OSWaitForEvent x10818           0x10293 _FindResourceW x1         0x1008d GetActiveLCD x3
+0x10037 lmalloc x709                    0x100ef _CloseFile x1              0x10111 _GetPrivateProfileString x1
+0x1003a _lfree x229                     0x10297 _FreeLibrary x1           0x10112 _WritePrivateProfileString x3
+0x10277 _wmkdir x185                    0x102cb GetApplicationHeadInfoA x1 0x102a7 CreateFile x3
+0x10039 lrealloc x59                    0x10038 lcalloc x1                 0x102ac DeviceIoControl x4
+0x1026f __wfopen x74                    0x100c5 _afnsplit x1              0x102ad CloseHandle x1
+0x10274 __wremove x22                   0x100c6 _afnmerge x1             0x10119 GetCurrentPathA x1
+0x10270 _wfindfirst x23                 0x10012 OSInitCriticalSection x3   0x1011a ProgramIsRunningA x3
+0x10279 _wchdir x3                      0x1000d OSCreateEvent x2           0x1001e InterruptInitialize x1
+0x102a1 WriteComDebugMsg x2             0x10020 InterruptDisable x1        0x10021 InterruptDone x1
+0x10000 OSCreateThread x1               0x10029 LCDOn x1                   0x100a5 GetSysTime x1
+                                        0x100c1 GetMasterIDInfo x1         0x100ec _OpenFile x2
 ```
+
+`__wfindnext` (0x10271) is absent: 0 calls in 10M steps. The pre-P1 census it
+replaced (38 distinct, `__wfindnext` ×2,053 = 82% at 2M) is preserved as the
+baseline column of `docs/evidence/2026-12-06-boot-after-p1.md`.
 
 Commands behind the numbers in §2:
 
 ```sh
-./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 4000000 --lenient
-./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 2000000 --lenient
-node web/verify.mjs            # 30/30, wasm reproduces the CLI service and MMIO counts
+cargo run --offline --release -q -p prime-cli -- \
+  firmware/armfir-2025-15270.elf --steps 10000000 --hle-report
+./target/release/prime-run.exe firmware/armfir-2025-15270.elf --steps 4000000 --hle-report
+node web/verify.mjs --steps=1000000 --chunks=10    # wasm reproduces the CLI pc/service/MMIO counts at 10M
 node web/page-check.mjs
 ```
+
