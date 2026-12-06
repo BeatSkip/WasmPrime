@@ -206,9 +206,9 @@ node page-check.mjs --fb=0x30602000 --format=rgba
 node page-check.mjs --fw=img --fb=0x80002000
 ```
 
-`verify.mjs` also checks the decoder against 13 known words (including
-`0xe8bd8010` → `pop {r4,r15}`) so the page cannot start
-mislabeling encodings.
+`verify.mjs` also checks the decoder against 14 known words (including
+`0xe8bd8010` → `pop {r4,r15}` and the Thumb format-2 regression
+`0x2b10` → `cmp r3,#16`) so the page cannot start mislabeling encodings.
 
 `page-check.mjs` is a harness, not a browser: it stubs `document`, the canvas
 2D context, `fetch`, `requestAnimationFrame` and the skin XML parse, then
@@ -221,11 +221,17 @@ of the status panel's redraw guard: it pauses a demonstrably live machine,
 asserts unchanged status lines produce no upload, then changes the content
 (one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (31 checks, both containers pass): plain
+What `verify.mjs` checks (35 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
 RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
-loader before any service call), RGB565 and RGBA blits, the "identical frame
+loader before any service call), timer parity over `prime_ticks` /
+`prime_callbacks` / `prime_unmapped_count` / `prime_blocks_*` (the tick count
+is the measured constant for the budget — the firmware arms the timer around
+step 81,840, not at step 0; the delivered-callback count equals the native
+constant N = 147 at the same 2,000,000-step budget; the timer block is mapped
+device traffic, and the boot's blocked-wait report is readable), RGB565 and
+RGBA blits, the "identical frame
 does not bump the version" contract, out-of-range rejection, key matrix
 transitions, the scan snapshot, a scan diff self-test (it pokes RAM directly —
 explicitly labelled, not firmware activity), every `$('id')` in `app.js` existing
@@ -265,7 +271,7 @@ including the P1 close measurement: `node web/verify.mjs
 --steps=1000000 --chunks=10` (2026-12-06) runs the same 10,000,000
 instructions with no fault at the same pc `0x307ffabc`, the same 64,926 MMIO
 reads / 3 writes, and the same 41-row service census as
-`prime-run --steps 10000000 --hle-report`. `node verify.mjs` is 31/31 on both
+`prime-run --steps 10000000 --hle-report`. `node verify.mjs` is 35/35 on both
 containers and `node page-check.mjs` passes against this artifact.
 
 One caveat stays: `prime-core` is being extended in parallel, so the
@@ -297,6 +303,9 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_tail_len/pc/op` | last 64 attempted instructions (same record the CLI prints) |
 | `prime_mmio_count/addr/kind/pc` | first-touch peripheral map |
 | `prime_hle_rows/number/state/count` | service census: every SDKLIB number the firmware called, its call count and its provenance state (0 Derived, 1 Ported, 2 Invented, 3 Unimplemented, 4 Unreached) |
+| `prime_ticks` / `prime_callbacks` / `prime_callbacks_suppressed` | timer stats: ticks elapsed by executed instructions, callbacks delivered at exact step boundaries, and callbacks suppressed by the firmware's mask state (reported, never dropped) |
+| `prime_unmapped_count` | distinct addresses still unmapped — the timer block `0x51000000..0x51000043` is mapped device traffic and no longer counts |
+| `prime_blocks_count/object/kind/first_step/waiter_pc/waits` | blocked-wait report, rebuilt after each run: objects the firmware waited on that nothing ever set (kind 0 event, 1 semaphore, 3 no such row) |
 | `prime_fb_blit` + geometry/version/hash | framebuffer reader |
 | `prime_key_*` | 8×8 key matrix (captured, not delivered) |
 | `prime_scan_*` | RAM-change scan |

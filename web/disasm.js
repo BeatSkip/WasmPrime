@@ -312,4 +312,9 @@ export const DECODER_TESTS = [
   // Frozen-core wall: `ldr r2,[sp,#40]` loads zero, then `blx r2` branches to it.
   { word: 0x9a0a, pc: 0x30601968, mode: { thumb: true }, expect: 'ldr r2,[sp,#40]' },
   { word: 0x4790, pc: 0x30601972, mode: { thumb: true }, expect: 'blx r2' },
+  // Thumb format 2 (001 op Rd imm8) regression, the case the P1 final review
+  // deferred: the mnemonic comes from the op field and Rd from bits 10:8, so
+  // `cmp #imm8` must not print as `movs`/`adds`. The CLI side of the same
+  // encoding is pinned by thumb_format2_reads_register_from_bits_10_8.
+  { word: 0x2b10, pc: 0x306169fe, mode: { thumb: true }, expect: 'cmp r3,#16' },
 ];
