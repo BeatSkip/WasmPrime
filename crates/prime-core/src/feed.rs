@@ -74,15 +74,13 @@ pub const RTC_EPOCH_SECS: u32 = 1_738_324_800;
 
 /// The master-ID serial `SDKLIB_GetMasterIDInfo` (0x100c1) reports.
 ///
-/// `svc::invoke` has no arm for that number — it is named in the symbol table
-/// (`crates/prime-core/src/svc.rs:1895`) and falls through the counted
-/// "unimplemented, return 0" path — so the value the guest sees today is 0.
-/// Pinning it keeps a feed-driven boot byte-identical to a default boot; Task 8
-/// of the plan makes the service answer with this field, and a non-zero serial
-/// then becomes a feed edit rather than a code change. (The reference's identity
-/// block carries the serial as a 16-character *string* —
-/// `refs/primeshim/src/system_shim.c:777` and `refs/primeu2/PrimU/svc_devices.cpp:85`
-/// — so no reference integer exists to copy.)
+/// The service arm writes this value into the identity block as its decimal
+/// string — the shape the references define, where the block carries the
+/// serial as a 16-character *string* (`refs/primeshim/src/system_shim.c:777`
+/// and `refs/primeu2/PrimU/svc_devices.cpp:85`) and both references hardcode
+/// a fabricated one, so no reference integer exists to copy. 0 keeps a
+/// feed-driven boot byte-identical to a default boot, and a non-zero serial
+/// is a feed edit rather than a code change.
 pub const SERIAL: u32 = 0;
 
 /// Measured byte size of each drive's committed contents in `workspace/`, in
@@ -469,12 +467,23 @@ impl Feed {
 
     /// Push the identity fields into the service layer's state.
     ///
-    /// The service layer's settings surface (`svc::set_settings`) belongs to the
-    /// identity task of the plan (Task 8: "drive clock, serial and drive state
-    /// from the feed"), which also replaces this body; until then the pinned
-    /// constants above are exactly what `svc` already answers, so a feed-driven
-    /// boot and a default boot cannot disagree yet.
-    pub fn apply_to_svc(&self) {}
+    /// Task 8's body: the clock's start instant, the master-ID serial, the
+    /// working directory and the timer ratio go in through
+    /// `svc::set_settings`, so a feed-driven boot answers with exactly what
+    /// the record pins — and an unflagged boot answers the same, because
+    /// `svc::Settings::default()` is this record's constants. The drive-state
+    /// half of the identity (free space, `_wmkdir`) is served live from the
+    /// attached workspace (`svc::attach_workspace`): the feed records the
+    /// measurement, the tree serves it, and for the committed tree the two are
+    /// the same bytes.
+    pub fn apply_to_svc(&self) {
+        crate::svc::set_settings(crate::svc::Settings {
+            rtc_epoch_secs: self.rtc_epoch_secs,
+            serial: self.serial,
+            current_path: self.current_path,
+            ticks_per_step: self.ticks_per_step,
+        });
+    }
 }
 
 /// Parse one decimal field, naming the line when it is not a number.
