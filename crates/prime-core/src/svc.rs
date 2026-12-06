@@ -455,6 +455,145 @@ pub fn report() -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Service state census
+// ---------------------------------------------------------------------------
+
+/// Provenance of one SDKLIB service, as the parity gate counts it.
+///
+/// The states follow the plan's service model. `Ported` is behaviour whose
+/// observable effect matches a reference implementation (a bare `return 0`
+/// stub counts: reproducing it is a port, never a derivation). `Invented` is
+/// an emulator-side answer no reference defines — a serial core has no host
+/// clock, scheduler or disk — with the reference that defines the *slot*
+/// cited. `Derived` is reserved for behaviour read out of the firmware itself
+/// (plan P7): nothing is `Derived` yet, and the gate prints that honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    /// Derived from evidence in the firmware image (plan P7, none yet).
+    Derived { evidence: &'static str },
+    /// Reproduced from a reference implementation (PrimeShim / PrimU2).
+    Ported { reference: &'static str },
+    /// Our answer; `reference` names the slot the reference leaves open.
+    Invented { reference: &'static str },
+    /// Counted by [`dispatch`] but not implemented in `invoke` yet.
+    Unimplemented { reason: &'static str },
+    /// The firmware has not called this number in this boot. [`usage`] only
+    /// records called numbers, so [`census`] never emits this state; it
+    /// exists so the model can name every number (the wasm ABI exposes it).
+    Unreached,
+}
+
+impl std::fmt::Display for ServiceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceState::Derived { evidence } => write!(f, "Derived({evidence})"),
+            ServiceState::Ported { reference } => write!(f, "Ported({reference})"),
+            ServiceState::Invented { reference } => write!(f, "Invented({reference})"),
+            ServiceState::Unimplemented { reason } => write!(f, "Unimplemented({reason})"),
+            ServiceState::Unreached => write!(f, "Unreached"),
+        }
+    }
+}
+
+/// One row of the service census: a reached number, its provenance, and how
+/// hard the firmware leaned on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CensusRow {
+    /// SDKLIB number as issued by the firmware (`0x10008` …).
+    pub number: u32,
+    /// Symbol from `refs/primeshim/tools/interruptmap.txt`.
+    pub name: &'static str,
+    /// Where the behaviour comes from ([`state`]).
+    pub state: ServiceState,
+    /// Times the firmware called it in this boot.
+    pub count: u32,
+    /// `pc` of the first call (the veneer, i.e. the `svc` instruction).
+    pub first_pc: u32,
+}
+
+impl std::fmt::Display for CensusRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "0x{:05x} {:<32} x{:<6} first@0x{:08x}  {}",
+            self.number, self.name, self.count, self.first_pc, self.state
+        )
+    }
+}
+
+/// The parity gate over a census: what the firmware reached, and how much of
+/// that is modelled, ported, or invented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GateStatus {
+    /// Distinct services the firmware called.
+    pub reached: usize,
+    /// Reached but only counted — the wall list. The gate target is zero.
+    pub unimplemented: usize,
+    pub ported: usize,
+    pub invented: usize,
+    /// Reserved for plan P7 (evidence from the firmware image); zero today.
+    pub derived: usize,
+}
+
+/// Every service the firmware has called in this boot, joined with its
+/// [`ServiceState`], in first-hit order (the same order as [`usage`]).
+pub fn census() -> Vec<CensusRow> {
+    usage()
+        .into_iter()
+        .map(|u| CensusRow {
+            number: u.number,
+            name: u.name,
+            state: state(u.number),
+            count: u.count,
+            first_pc: u.first_pc,
+        })
+        .collect()
+}
+
+/// Count a census into the parity gate.
+fn gate_of(rows: &[CensusRow]) -> GateStatus {
+    let mut g = GateStatus { reached: rows.len(), ..GateStatus::default() };
+    for row in rows {
+        match row.state {
+            ServiceState::Derived { .. } => g.derived += 1,
+            ServiceState::Ported { .. } => g.ported += 1,
+            ServiceState::Invented { .. } => g.invented += 1,
+            ServiceState::Unimplemented { .. } => g.unimplemented += 1,
+            ServiceState::Unreached => {}
+        }
+    }
+    g
+}
+
+/// The parity gate over the current boot: how many services the firmware
+/// reached, how many are still unimplemented, and the Ported/Invented
+/// distribution. The plan's gate is zero `unimplemented` among `reached`.
+pub fn gate() -> GateStatus {
+    gate_of(&census())
+}
+
+/// Human census table plus the parity gate line.
+///
+/// ```ignore
+/// println!("{}", prime_core::svc::census_report());
+/// ```
+pub fn census_report() -> String {
+    let rows = census();
+    let g = gate_of(&rows);
+    let mut out = format!("BESTA service census: {} reached, in first-hit order:\n", g.reached);
+    for row in &rows {
+        out.push_str("  ");
+        out.push_str(&row.to_string());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "parity gate: {} reached, {} unimplemented, {} ported, {} invented, {} derived\n",
+        g.reached, g.unimplemented, g.ported, g.invented, g.derived
+    ));
+    out
+}
+
 /// Forget all service state (counters, objects, arena). Call this when a
 /// driver boots a second image in the same process without a fresh `Cpu`.
 pub fn reset() {
@@ -1754,6 +1893,123 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
         }
 
         _ => (0, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service state table (the census's provenance)
+// ---------------------------------------------------------------------------
+
+/// Provenance of service `number`: one arm per number `invoke` implements,
+/// each citing the reference that defines the behaviour — or, for
+/// [`ServiceState::Invented`], the reference that defines the slot our answer
+/// fills. Every other number (including ones the firmware reaches, like
+/// `__wfindnext` `0x10271` today) falls to `Unimplemented`, which is exactly
+/// the wall list the parity gate counts. `refs/primeshim` and `refs/primeu2`
+/// are read-only evidence; a difference between our behaviour and theirs is
+/// recorded here, never patched away in the clone.
+pub fn state(number: u32) -> ServiceState {
+    use ServiceState::*;
+    match number {
+        // ---- threads: thread_t descriptors (refs/primeu2/PrimU/svc_thread.cpp)
+        s::OS_CREATE_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:75 (thread_t descriptor, magic 0x100)" },
+        s::OS_TERMINATE_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:133 (exit code at +0x0c)" },
+        s::OS_SET_THREAD_PRIORITY => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:185 (slot at +0x22, true/false)" },
+        s::OS_GET_THREAD_PRIORITY => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:171" },
+        s::OS_SUSPEND_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:205 (flags at +0x20, true/false)" },
+        s::OS_RESUME_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:225" },
+        s::OS_WAKEUP_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:245 (nothing blocks in a serial core, so the wake-up always succeeds)" },
+        s::OS_EXIT_THREAD => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:155 (no scheduler to unwind; the exit path continues on the current stack)" },
+        s::OS_SLEEP => Invented { reference: "refs/primeshim/src/system_shim.c:272 (serial HLE: idle time advances the virtual clock, never the host's nanosleep)" },
+
+        // ---- semaphores
+        s::OS_CREATE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:305 (descriptor, magic 0x200, counter at +0x08)" },
+        s::OS_WAIT_SEMAPHORE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:328 (wait_result_t ported; a serial core cannot block, so a zero counter answers WAIT_TIMEOUT at once)" },
+        s::OS_RELEASE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:343" },
+        s::OS_CLOSE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:358" },
+
+        // ---- events
+        s::OS_CREATE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:382 (descriptor, magic 0x201, flag +0x04, latch +0x08)" },
+        s::OS_WAIT_EVENT => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:407 (auto-reset and wait_result_t ported; an unset event answers WAIT_TIMEOUT at once)" },
+        s::OS_SET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:433" },
+        s::OS_RESET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:452" },
+        s::OS_CLOSE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:471" },
+
+        // ---- critical sections
+        s::OS_INIT_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:493 (magic 0x202, count at +0x08)" },
+        s::OS_ENTER_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:519 (count at +0x08; a serial core has no host lock to take)" },
+        s::OS_LEAVE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:539" },
+        s::OS_DELETE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:559 (no host object to free; the arena has no free list)" },
+
+        // ---- error state
+        s::OS_SET_LAST_ERROR => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:279" },
+        s::OS_GET_LAST_ERROR => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:289" },
+
+        // ---- message queues: emulator-side rings of single words
+        s::OS_CREATE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:622 (the reference keeps a host queue; no host pointer may enter guest RAM)" },
+        s::OS_POST_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:648" },
+        s::OS_SEND_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:669" },
+        s::OS_PEEK_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:689" },
+        s::OS_GET_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:709" },
+        s::OS_CLOSE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:729" },
+
+        // ---- interrupts
+        s::INTERRUPT_INITIALIZE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:36 (weak return 0; we also remember the handler so vector chaining sees it)" },
+        s::INTERRUPT_ENABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:37 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_DISABLE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:38 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_DONE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:39 (weak return 0; we answer 1 = success)" },
+        s::INTERRUPT_SET_MODE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:40 (weak return 0; we answer 1 = success)" },
+        s::DISABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:41 (weak return 0)" },
+        s::ENABLE_AUTOSYNC => Ported { reference: "refs/primeshim/src/syscall_stubs.c:42 (weak return 0)" },
+
+        // ---- vectors
+        s::GETVECT => Invented { reference: "refs/primeshim/src/syscall_stubs.c:43 (weak return 0; we hand back a callable return-0 stub so a branch-through stays safe)" },
+        s::SETVECT => Ported { reference: "refs/primeshim/src/syscall_stubs.c:44 (weak return 0; we also remember the handler)" },
+
+        // ---- LCD
+        s::GET_LCD_CONTRAST => Invented { reference: "refs/primeshim/src/syscall_stubs.c:45 (weak return 0; we answer the remembered contrast)" },
+        s::SET_LCD_CONTRAST => Ported { reference: "refs/primeshim/src/syscall_stubs.c:46 (weak return 0; we also remember it)" },
+        s::LCD_ON => Ported { reference: "refs/primeshim/src/syscall_stubs.c:47 (weak return 0; we also remember the state)" },
+        s::LCD_OFF => Ported { reference: "refs/primeshim/src/syscall_stubs.c:48 (weak return 0; we also remember the state)" },
+        s::CHECK_LCD_ON => Invented { reference: "refs/primeshim/src/syscall_stubs.c:49 (weak return 0; we answer the remembered on/off state)" },
+
+        // ---- timers
+        s::SET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:52 (weak return 0; we also remember the handler)" },
+        s::GET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:54 (weak return 0; round-trips SetTimer1IntHandler)" },
+
+        // ---- heap: guest-RAM bump arena (no host pointer may enter guest RAM)
+        s::LMALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:162 (malloc; here a guest-RAM bump arena)" },
+        s::LCALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:160 (calloc; the arena hands out zeroed blocks)" },
+        s::LREALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:163 (realloc; grow copies into a fresh block, shrink keeps the address)" },
+        s::LFREE => Ported { reference: "refs/primeshim/src/system_shim.c:161 (free; returns the pointer, as primeu2 does)" },
+        s::ALLOC_BLOCK => Invented { reference: "refs/primeshim/src/syscall_stubs.c:331 (weak return 0; treated as lmalloc so the caller gets a block)" },
+
+        // ---- time: the clock is virtual and never the host's
+        s::GET_SYS_TIME => Invented { reference: "refs/primeshim/src/system_shim.c:291 (16-byte struct ported; the clock is virtual — build date + 1 ms per 1000 instructions — and never the host clock)" },
+        s::GET_LANGUAGE_TYPE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:175 (weak return 0; we answer 1 = English)" },
+
+        // ---- path queries
+        s::GET_CURRENT_PATH_A => Invented { reference: "refs/primeshim/src/system_shim.c:31 (the reference answers \\\\.\\ARMFIR.ROM; we answer A:\\ so the DOS paths resolve)" },
+
+        // ---- boot-path services, found by measurement
+        s::WRITE_COM_DEBUG_MSG => Ported { reference: "refs/primeshim/src/system_shim.c:63 (log the format string, return 0)" },
+        s::LOAD_LIBRARY_A => Ported { reference: "refs/primeshim/src/system_shim.c:54 (magic handle 0x5d11bd11 for sdklib.dll, 0 otherwise)" },
+        s::GET_MODULE_FILE_NAME_A => Ported { reference: "refs/primeshim/src/system_shim.c:58 (A:\\WINDOW\\SYSTEM\\SDKLIB.DLL for the magic handle)" },
+        s::FIND_RESOURCE_W => Ported { reference: "refs/primeshim/src/syscall_stubs.c:665 (weak return 0)" },
+        s::FREE_LIBRARY => Invented { reference: "refs/primeshim/src/syscall_stubs.c:669 (weak return 0; we answer success for the magic SDKLIB handle)" },
+        s::GET_APPLICATION_HEAD_INFO_A => Ported { reference: "refs/primeshim/src/syscall_stubs.c:721 (weak return 0; we also zero the 0x84-byte loader_applet_info_t, refs/primeshim/src/filesystem.c)" },
+        s::PROGRAM_IS_RUNNING_A => Invented { reference: "refs/primeshim/src/system_shim.c:34 (152-byte descriptor, +0x58 running, +0x70 data file; the reference gates on \\\\.\\ARMFIR.ROM, we answer for any non-empty path)" },
+
+        // ---- DOS path helpers and the built-in file table
+        s::AFN_SPLIT => Ported { reference: "refs/primeshim/src/filesystem.c:1219 (FNSPLIT_* mask of the parts found)" },
+        s::AFN_MERGE => Ported { reference: "refs/primeshim/src/filesystem.c:1291" },
+        s::AGETCURDIR => Invented { reference: "refs/primeshim/src/syscall_stubs.c:233 (weak return 0; we write A:\\ and return its length)" },
+        s::OPEN_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1450 (the reference opens real files; we serve a byte-less in-RAM table until the VFS lands)" },
+        s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
+        s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (every built-in entry is empty, so a read is the reference's EOF answer: 0)" },
+        s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1502 (the entry's size; every built-in entry is 0 today)" },
+
+        _ => Unimplemented { reason: "no implementation yet" },
     }
 }
 
