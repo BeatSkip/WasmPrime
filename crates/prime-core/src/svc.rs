@@ -694,22 +694,25 @@ pub struct Settings {
     pub serial: u32,
     /// The guest's working directory (`GetCurrentPathA`), ASCII.
     pub current_path: &'static str,
-    /// Instructions per tick — the recorded timer ratio. No timer peripheral
-    /// exists yet, so the clock advances by the pinned 1 ms per 1000
-    /// instructions and this field waits for the day one does.
+    /// Instructions per tick — the recorded timer ratio, the same number the
+    /// CLI pushes into the timer block for the same run
+    /// (`soc.cpu.bus.timer.set_steps_per_tick`), so the feed records one ratio
+    /// rather than two.
     pub ticks_per_step: u32,
 }
 
 impl Default for Settings {
     /// The pinned constants `Feed::default_for_boot()` records: one definition
-    /// in `feed.rs`, reused here, so the defaults and the feed cannot drift.
+    /// (`feed.rs`) or the module that owns it (`timer.rs`), reused here, so the
+    /// defaults and the feed cannot drift.
     fn default() -> Self {
         Settings {
             rtc_epoch_secs: crate::feed::RTC_EPOCH_SECS,
             serial: crate::feed::SERIAL,
             current_path: crate::feed::CURRENT_PATH,
-            // One tick per instruction: the identity ratio (feed.rs).
-            ticks_per_step: 1,
+            // 80 executed instructions per tick — the timer block's pinned
+            // ratio and the value the feed records (Task 5).
+            ticks_per_step: crate::timer::DEFAULT_STEPS_PER_TICK,
         }
     }
 }
@@ -2563,10 +2566,11 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
 /// each citing the reference that defines the behaviour — or, for
 /// [`ServiceState::Invented`], the reference that defines the slot our answer
 /// fills. Every other number (including ones the firmware reaches, like
-/// `__wfindnext` `0x10271` today) falls to `Unimplemented`, which is exactly
-/// the wall list the parity gate counts. `refs/primeshim` and `refs/primeu2`
-/// are read-only evidence; a difference between our behaviour and theirs is
-/// recorded here, never patched away in the clone.
+/// `__wfopen` `0x1026f` — 74 calls, first at `0x307fd9e8` on this fixture —
+/// and the rest of the gate's wall list) falls to `Unimplemented`, which is
+/// exactly the wall list the parity gate counts. `refs/primeshim` and
+/// `refs/primeu2` are read-only evidence; a difference between our behaviour
+/// and theirs is recorded here, never patched away in the clone.
 pub fn state(number: u32) -> ServiceState {
     use ServiceState::*;
     match number {

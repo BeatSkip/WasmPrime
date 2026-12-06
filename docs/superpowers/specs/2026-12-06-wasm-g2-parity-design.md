@@ -355,6 +355,9 @@ then beat it, same tests.
   how `SetSupportDoubleLCD` is honoured.
 - The `cmp` disassembly discrepancy in the CLI (`0xe3510000` printed as `cmp r0,#0`;
   `web/disasm.js` gets it right): fix in `prime-cli`'s formatter, with a test.
+  **Done** — `239db9a` fixed the CLI formatter (ARM test ops name Rn, `cmp r1,#0`; pinned
+  by `arm_test_ops_print_rn_not_rd`) and `45c5581` fixed the Thumb format-2 mnemonic in
+  `web/disasm.js`; `thumb_format2_reads_register_from_bits_10_8` pins the CLI side.
 
 ## Appendix — services reached after P1
 

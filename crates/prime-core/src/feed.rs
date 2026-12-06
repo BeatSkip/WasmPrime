@@ -29,15 +29,15 @@
 //! Line-oriented `key value` text, version first, one line per field, and one
 //! line per key event. Numbers are decimal; `free_space` carries the two drives
 //! (`A:`, `C:`) in that order; the decoder rejects an unknown key, a field it
-//! cannot parse, a missing field, and a version it does not know — a truncated
-//! or foreign feed must fail by name rather than replay against the wrong disk
-//! (review focus 5).
+//! cannot parse, a missing field, a field that appears twice, and a version it
+//! does not know — a truncated, duplicated or foreign feed must fail by name
+//! rather than replay against the wrong disk, image or ratio (review focus 5).
 //!
 //! ```text
 //! feed_version 1
 //! image_fnv <u64>
 //! workspace_fnv <u64>
-//! ticks_per_step <u32>
+//! ticks_per_step <u32>              (instructions per tick: the timer ratio)
 //! steps <u64>
 //! rtc_epoch_secs <u32>
 //! serial <u32>
@@ -140,6 +140,13 @@ pub enum FeedError {
     /// A line this version does not define, a value that does not parse, or —
     /// with `line: 0` — a required field that was absent from the text.
     BadField { line: usize },
+    /// A non-version field this version allows exactly once appeared again on
+    /// `line` (a second `feed_version` is [`FeedError::BadField`]: it is not a
+    /// field line at all, it is two records concatenated).
+    ///
+    /// Last-wins would replay a value the encoder never wrote — two ratios in
+    /// one record is a hand edit half-applied, not a longer record (P2 Task 5).
+    DuplicateField { line: usize },
     /// The feed was recorded against a different workspace image.
     WorkspaceMismatch { feed: u64, loaded: u64 },
 }
@@ -157,6 +164,10 @@ impl std::fmt::Display for FeedError {
             FeedError::BadField { line } => {
                 write!(f, "feed line {line} is not a field feed_version {FEED_VERSION} defines")
             }
+            FeedError::DuplicateField { line } => write!(
+                f,
+                "feed line {line} repeats a field feed_version {FEED_VERSION} allows exactly once"
+            ),
             FeedError::WorkspaceMismatch { feed, loaded } => write!(
                 f,
                 "feed was recorded against workspace 0x{feed:016x}, but the loaded tree is 0x{loaded:016x}"
@@ -248,7 +259,10 @@ pub struct Feed {
     /// Fingerprint of the Disk `A:`/`C:` tree that was loaded; see
     /// [`WORKSPACE_FNV`].
     pub workspace_fnv: u64,
-    /// Instructions per tick, i.e. the timer ratio (spec §8.8).
+    /// Instructions per tick, i.e. the timer ratio (spec §8.8): the value the
+    /// run's timer block is set to before the first instruction. 0 is not a
+    /// ratio (`timer::TimerBlock::set_steps_per_tick` refuses one), so a feed
+    /// that records it describes a run this build cannot perform.
     pub ticks_per_step: u32,
     /// Instruction budget the run was measured with.
     pub steps: u64,
@@ -277,9 +291,12 @@ impl Feed {
             // The caller knows its image; 0 means "not pinned to one image".
             image_fnv: 0,
             workspace_fnv: WORKSPACE_FNV,
-            // No timer peripheral yet: one tick per instruction is the identity
-            // ratio, and it keeps the recorded value honest rather than guessed.
-            ticks_per_step: 1,
+            // The timer block's pinned ratio, one definition for both: 80
+            // executed instructions per tick makes the MMIO counter and
+            // `GetSysTime` the same clock (10⁶ steps per virtual second). The
+            // field keeps its version-1 name and meaning — instructions per
+            // tick — so a feed recorded with 1 still replays at 1, honestly.
+            ticks_per_step: crate::timer::DEFAULT_STEPS_PER_TICK,
             // `prime-run`'s default budget, so an unedited feed describes the
             // run the harness performs.
             steps: 2_000_000,
@@ -369,30 +386,31 @@ impl Feed {
             } else {
                 match key {
                     "image_fnv" => {
+                        seen_once(&mut seen, 1 << 0, line)?;
                         feed.image_fnv = number::<u64>(rest, line)?;
-                        seen |= 1 << 0;
                     }
                     "workspace_fnv" => {
+                        seen_once(&mut seen, 1 << 1, line)?;
                         feed.workspace_fnv = number::<u64>(rest, line)?;
-                        seen |= 1 << 1;
                     }
                     "ticks_per_step" => {
+                        seen_once(&mut seen, 1 << 2, line)?;
                         feed.ticks_per_step = number::<u32>(rest, line)?;
-                        seen |= 1 << 2;
                     }
                     "steps" => {
+                        seen_once(&mut seen, 1 << 3, line)?;
                         feed.steps = number::<u64>(rest, line)?;
-                        seen |= 1 << 3;
                     }
                     "rtc_epoch_secs" => {
+                        seen_once(&mut seen, 1 << 4, line)?;
                         feed.rtc_epoch_secs = number::<u32>(rest, line)?;
-                        seen |= 1 << 4;
                     }
                     "serial" => {
+                        seen_once(&mut seen, 1 << 5, line)?;
                         feed.serial = number::<u32>(rest, line)?;
-                        seen |= 1 << 5;
                     }
                     "free_space" => {
+                        seen_once(&mut seen, 1 << 6, line)?;
                         let mut values = rest.split_whitespace();
                         let a = values.next().ok_or(FeedError::BadField { line })?;
                         let c = values.next().ok_or(FeedError::BadField { line })?;
@@ -403,9 +421,9 @@ impl Feed {
                             a.parse::<u32>().map_err(|_| FeedError::BadField { line })?,
                             c.parse::<u32>().map_err(|_| FeedError::BadField { line })?,
                         ];
-                        seen |= 1 << 6;
                     }
                     "current_path" => {
+                        seen_once(&mut seen, 1 << 7, line)?;
                         feed.current_path = match PATHS.iter().find(|p| **p == rest) {
                             Some(path) => path,
                             // A path we do not own cannot be handed to the guest
@@ -413,7 +431,6 @@ impl Feed {
                             // leaking a fresh string per parse.
                             None => return Err(FeedError::BadField { line }),
                         };
-                        seen |= 1 << 7;
                     }
                     "key" => {
                         let mut values = rest.split_whitespace();
@@ -489,4 +506,19 @@ impl Feed {
 /// Parse one decimal field, naming the line when it is not a number.
 fn number<T: std::str::FromStr>(text: &str, line: usize) -> Result<T, FeedError> {
     text.trim().parse::<T>().map_err(|_| FeedError::BadField { line })
+}
+
+/// Mark required field `bit` as seen, or refuse the line as a duplicate.
+///
+/// One line per field is the format's rule, not an encoder habit: a decoder
+/// that takes the last line replays half of a hand-edited record — two
+/// `ticks_per_step` values, one of them silently adopted — which is the exact
+/// failure mode this parser exists to prevent. `key` lines are a list, not a
+/// field, so pressing a key twice is still a valid record.
+fn seen_once(seen: &mut u16, bit: u16, line: usize) -> Result<(), FeedError> {
+    if *seen & bit != 0 {
+        return Err(FeedError::DuplicateField { line });
+    }
+    *seen |= bit;
+    Ok(())
 }
