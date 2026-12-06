@@ -36,6 +36,7 @@ const state = {
   firmwareBytes: null,
   running: false,
   fbEnabled: false,
+  fbManual: false,
   lcdImage: null,
   lcdSignature: '',
   lastStatsAt: 0,
@@ -233,6 +234,11 @@ function boot() {
     machine.setLenient(true);
     state.lcdSignature = '';
     state.lastBlitInstructions = -1;
+    if (!state.fbManual) {
+      state.fbEnabled = false;
+      $('fbOn').checked = false;
+      $('fbAddr').disabled = true;
+    }
     // The ELF lives at 0x30600000 and the update image at 0x80000000: move the
     // probe address into the new RAM window so a firmware switch does not
     // silently point the LCD outside RAM.
@@ -466,6 +472,24 @@ function tick(now) {
     }
   }
 
+  // Auto-bind to the OS `LCD_MAGIC` active pane once `GetActiveLCD` runs,
+  // unless the user explicitly pinned a custom framebuffer probe.
+  if (!state.fbManual) {
+    const lcd = machine.activeLcd();
+    if (lcd && (!state.fbEnabled || machine.framebuffer.addr !== lcd.addr || machine.framebuffer.format !== FB_FORMAT.bgra8888)) {
+      machine.syncActiveLcd();
+      $('fbAddr').value = hex32(lcd.addr);
+      $('fbFormat').value = 'bgra';
+      $('fbOn').checked = true;
+      $('fbAddr').disabled = false;
+      state.fbEnabled = true;
+      state.lcdSignature = '';
+      state.fbConfigVersion += 1;
+      $('fbHint').textContent =
+        `OS active LCD pane at ${hex32(lcd.addr)} (LCD_MAGIC ${hex32(lcd.magicAddr)}, BGRA8888, stride ${lcd.stride})`;
+    }
+  }
+
   // Framebuffer: convert in wasm, upload only when the emulator advanced or the
   // probe changed — never rebuild pixels the CPU did not touch.
   if (state.fbEnabled) {
@@ -502,7 +526,9 @@ function tick(now) {
 }
 
 function currentFormat() {
-  return $('fbFormat').value === 'rgba' ? FB_FORMAT.rgba8888 : FB_FORMAT.rgb565;
+  const val = $('fbFormat').value;
+  if (val === 'bgra') return FB_FORMAT.bgra8888;
+  return val === 'rgba' ? FB_FORMAT.rgba8888 : FB_FORMAT.rgb565;
 }
 
 function applyFramebufferSettings() {
@@ -512,7 +538,9 @@ function applyFramebufferSettings() {
     return;
   }
   if (!state.machine) return;
-  state.machine.setFramebuffer({ addr, format: currentFormat() });
+  const lcd = state.machine.activeLcd();
+  const stride = lcd && lcd.addr === addr && currentFormat() === FB_FORMAT.bgra8888 ? lcd.stride : 0;
+  state.machine.setFramebuffer({ addr, format: currentFormat(), stride });
   state.lcdSignature = '';
   state.fbConfigVersion += 1;
   $('fbStatus').textContent = `pending ${FB_FORMAT_NAMES[currentFormat()]} @ ${hex32(addr)}`;
@@ -530,7 +558,7 @@ function runScan() {
   state.running = false;
   updateRunButton();
   const format = currentFormat();
-  const windowBytes = format === FB_FORMAT.rgba8888 ? LCD_WIDTH * LCD_HEIGHT * 4 : LCD_BYTES_RGB565;
+  const windowBytes = bytesPerPixel(format) * LCD_WIDTH * LCD_HEIGHT;
   const chunks = Number($('scanChunks').value) || 5;
   const result = machine.scanForFramebuffer({
     windowBytes,
@@ -606,9 +634,11 @@ async function main() {
     const initial = firmwareFromQuery(location.search);
     if (query.get('fb')) $('fbAddr').value = query.get('fb');
     if (query.get('format') === 'rgba' || query.get('format') === 'rgba8888') $('fbFormat').value = 'rgba';
+    if (query.get('format') === 'bgra' || query.get('format') === 'bgra8888') $('fbFormat').value = 'bgra';
     if (query.get('fb')) {
       $('fbOn').checked = true;
       state.fbEnabled = true;
+      state.fbManual = true;
     }
     applyFramebufferSettings();
 
@@ -675,13 +705,44 @@ $('firmwarePick').addEventListener('change', async (event) => {
 });
 $('fbOn').addEventListener('change', () => {
   state.fbEnabled = $('fbOn').checked;
+  state.fbManual = true;
   $('fbAddr').disabled = !state.fbEnabled;
   state.lcdSignature = '';
   if (state.fbEnabled) applyFramebufferSettings();
 });
-$('fbAddr').addEventListener('change', applyFramebufferSettings);
-$('fbFormat').addEventListener('change', applyFramebufferSettings);
-$('fbApply').addEventListener('click', applyFramebufferSettings);
+$('fbAddr').addEventListener('change', () => {
+  state.fbManual = true;
+  applyFramebufferSettings();
+});
+$('fbFormat').addEventListener('change', () => {
+  state.fbManual = true;
+  applyFramebufferSettings();
+});
+$('fbApply').addEventListener('click', () => {
+  state.fbManual = true;
+  applyFramebufferSettings();
+});
+if ($('fbAuto')) {
+  $('fbAuto').addEventListener('click', () => {
+    state.fbManual = false;
+    if (!state.machine) return;
+    const lcd = state.machine.activeLcd();
+    if (lcd) {
+      state.machine.syncActiveLcd();
+      $('fbAddr').value = hex32(lcd.addr);
+      $('fbFormat').value = 'bgra';
+      $('fbOn').checked = true;
+      $('fbAddr').disabled = false;
+      state.fbEnabled = true;
+      state.lcdSignature = '';
+      state.fbConfigVersion += 1;
+      $('fbHint').textContent =
+        `OS active LCD pane at ${hex32(lcd.addr)} (LCD_MAGIC ${hex32(lcd.magicAddr)}, BGRA8888, stride ${lcd.stride})`;
+    } else {
+      $('fbHint').textContent = 'waiting for OS GetActiveLCD…';
+    }
+  });
+}
 $('scnapshot').addEventListener('click', () => {
   if (!state.machine) return;
   const blocks = state.machine.snapshotScan();
@@ -690,7 +751,7 @@ $('scnapshot').addEventListener('click', () => {
 $('scanRank').addEventListener('click', () => {
   if (!state.machine) return;
   const format = currentFormat();
-  const windowBytes = format === FB_FORMAT.rgba8888 ? LCD_WIDTH * LCD_HEIGHT * 4 : LCD_BYTES_RGB565;
+  const windowBytes = bytesPerPixel(format) * LCD_WIDTH * LCD_HEIGHT;
   const changed = state.machine.scanChangedBytes();
   const candidates = state.machine.scanCandidates({ windowBytes, stepBytes: 1024, max: 10 });
   const body = $('scanTable');
@@ -719,9 +780,12 @@ globalThis.primeDemo = {
     const parsed = typeof addr === 'string' ? parseAddress(addr) : parseAddress('0x' + Number(addr).toString(16));
     if (parsed === null) return 'address must be 0..0xffffffff (number or hex string)';
     $('fbAddr').value = hex32(parsed);
-    $('fbFormat').value = format === 'rgba' || format === 1 || format === 'rgba8888' ? 'rgba' : 'rgb565';
+    if (format === 'bgra' || format === 2 || format === 'bgra8888') $('fbFormat').value = 'bgra';
+    else if (format === 'rgba' || format === 1 || format === 'rgba8888') $('fbFormat').value = 'rgba';
+    else $('fbFormat').value = 'rgb565';
     $('fbOn').checked = true;
     state.fbEnabled = true;
+    state.fbManual = true;
     applyFramebufferSettings();
     return { addr: parsed, format: FB_FORMAT_NAMES[currentFormat()] };
   },

@@ -90,9 +90,11 @@
       <select id="fbFormat" aria-label="framebuffer format">
         <option value="rgb565">RGB565</option>
         <option value="rgba">RGBA8888</option>
+        <option value="bgra">BGRA8888 (OS)</option>
       </select>
       <input id="fbAddr" class="txt" type="text" value="0x80002000" size="11" aria-label="framebuffer address" />
       <button id="fbApply">Apply</button>
+      <button id="fbAuto" title="Point the LCD at the active OS LCD_MAGIC pane">OS LCD</button>
     </div>
     <div class="hint" id="fbHint">raw RAM window — unverified until the OS writes it</div>
     <div class="hint" id="fbStatus">framebuffer off: the LCD shows emulator status, never fake calculator output</div>

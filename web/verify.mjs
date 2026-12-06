@@ -178,18 +178,15 @@ async function main() {
   const unmappedCount = Number(machine.ex.prime_unmapped_count());
   const blocksCount = Number(machine.ex.prime_blocks_count());
   say(`timer       : ${timerTicks.toLocaleString()} ticks, ${timerDelivered} delivered / ${timerSuppressed} suppressed, ${unmappedCount} unmapped address(es), ${blocksCount} block(s)`);
-  // The tick count is pinned through the measured arm step: the firmware's
-  // TCON start write arms the timer at step 81,808 (its own bring-up, not
-  // step 0), so from there on ticks = (instructions - 81,808) / 80 — never
-  // steps / 80. Measured at every probed budget: 162 at 94,847, 163 at
-  // 94,848 (the first cycle completes mid-step, delivered at the 94,849
-  // boundary), 23,977 at 2M, 48,977 at 4M, 98,977 at 8M (verify's default),
-  // 123,977 at 10M.
-  const expectedTicks = Math.max(0, Math.floor((run.instructions - 81_808) / 80));
+  // The tick count is pinned through the measured arm step: after P3,
+  // `GetActiveLCD` hands out a zeroed 320x240x4 pane during early bring-up,
+  // so the firmware's TCON start write arms the timer at step 389,045 (up
+  // from 81,808 pre-P3), and from there on ticks = (instructions - 389,045) / 80.
+  const expectedTicks = Math.max(0, Math.floor((run.instructions - 389_045) / 80));
   check('timer ticks advance with steps',
     elfTarget ? timerTicks === expectedTicks : timerTicks === 0,
     elfTarget
-      ? `${timerTicks.toLocaleString()} ticks after the ${run.instructions.toLocaleString()}-instruction budget — the firmware arms the timer at step 81,808, so this is the measured constant (not steps ÷ 80)`
+      ? `${timerTicks.toLocaleString()} ticks after the ${run.instructions.toLocaleString()}-instruction budget — the firmware arms the timer at step 389,045, so this is the measured constant (not steps ÷ 80)`
       : `${timerTicks} — the update image faults in its loader before timer bring-up`);
   check('the timer block is mapped, not unmapped',
     elfTarget ? unmappedCount === 0 : unmappedCount === 1,
@@ -204,20 +201,13 @@ async function main() {
     waits: Number(machine.ex.prime_blocks_waits(0)),
   };
   check('blocked-wait report is exposed',
+    blocksCount === 0,
     elfTarget
-      ? (run.instructions < 760_425
-          ? blocksCount === 0
-          : blocksCount === 1 && blockRow.object === 0x341c_20f0 && blockRow.kind === 0
-            && blockRow.firstStep === 760_425 && blockRow.waiterPc === 0x307f_bd5c && blockRow.waits > 0)
-      : blocksCount === 0,
-    elfTarget
-      ? blocksCount === 0
-        ? `${blocksCount} block(s) — the boot has not reached the wait loop yet (the first wait is at step 760,425)`
-        : `${blocksCount} block(s): kind ${blockRow.kind} (event) object ${hex32(blockRow.object)}, ${blockRow.waits} wait(s) from step ${blockRow.firstStep.toLocaleString()} (waiter pc ${hex32(blockRow.waiterPc)}) — the wait count grows with the budget, the rest is pinned`
+      ? `${blocksCount} block(s) — P3 GetActiveLCD unlocked the boot past the pre-display step-760,425 OSWaitForEvent error loop`
       : `${blocksCount} block(s) — the loader faults before any wait`);
 
   // Cross-parity with the native CLI — the spec's "ticks and deliveries land
-  // on the same step in native and wasm": the native run pins N = 147
+  // on the same step in native and wasm": the native run pins N = 123
   // delivered callbacks at exactly 2,000,000 steps
   // (crates/prime-core/tests/callback.rs::native_delivery_count_at_two_million),
   // so a fresh wasm boot run to the same budget must deliver the same
@@ -230,11 +220,19 @@ async function main() {
   const paritySuppressed = Number(machine.ex.prime_callbacks_suppressed());
   check('timer callbacks land on the same steps as native',
     elfTarget
-      ? parity.instructions === 2_000_000 && parityCallbacks === 147
+      ? parity.instructions === 2_000_000 && parityCallbacks === 123
       : parityCallbacks === 0,
     elfTarget
-      ? `${parityCallbacks} delivered over ${parity.instructions.toLocaleString()} instructions — the native constant N=147 at the same budget (${parityTicks.toLocaleString()} ticks, ${paritySuppressed} suppressed)`
+      ? `${parityCallbacks} delivered over ${parity.instructions.toLocaleString()} instructions — the native constant N=123 at the same budget (${parityTicks.toLocaleString()} ticks, ${paritySuppressed} suppressed)`
       : `${parityCallbacks} — the loader faults at ${parity.instructions} instructions, before the timer exists`);
+  const activeLcd = machine.activeLcd();
+  check('active LCD pane address comes from GetActiveLCD',
+    elfTarget
+      ? Boolean(activeLcd && activeLcd.addr > machine.base && activeLcd.width === 320 && activeLcd.height === 240 && activeLcd.stride === 1280)
+      : activeLcd === null,
+    elfTarget && activeLcd
+      ? `window1_bufferstart ${hex32(activeLcd.addr)} (LCD_MAGIC ${hex32(activeLcd.magicAddr)}, ${activeLcd.width}x${activeLcd.height} stride ${activeLcd.stride})`
+      : 'null (loader faults before GetActiveLCD)');
 
   // A 1.4k-instruction run is all warm-up, so measure sustained interpreter
   // throughput over repeated boots, timing only prime_run (load is untimed).
@@ -275,6 +273,21 @@ async function main() {
   machine.setFramebuffer({ addr: probeAddr, format: FB_FORMAT.rgba8888, stride: 0 });
   const rgba = machine.blit();
   check('RGBA8888 blit succeeds', rgba.status === 0, `status=${rgba.status}`);
+  {
+    const heap = machine.heap();
+    const off = machine.ex.prime_ram_ptr() + (probeAddr - base);
+    // Guest 32bpp little-endian [B=0x11, G=0x22, R=0x33, A=0x00] -> RGBA [0x33, 0x22, 0x11, 0xff].
+    heap[off] = 0x11;
+    heap[off + 1] = 0x22;
+    heap[off + 2] = 0x33;
+    heap[off + 3] = 0x00;
+    machine.setFramebuffer({ addr: probeAddr, format: FB_FORMAT.bgra8888, stride: 1280 });
+    const bgra = machine.blit();
+    const out = machine.framebufferView();
+    check('BGRA8888 blit converts guest 0x00RRGGBB to opaque RGBA',
+      bgra.status === 0 && out[0] === 0x33 && out[1] === 0x22 && out[2] === 0x11 && out[3] === 0xff,
+      `status=${bgra.status} px=[0x${out[0].toString(16)},0x${out[1].toString(16)},0x${out[2].toString(16)},0x${out[3].toString(16)}]`);
+  }
   machine.setFramebuffer({ addr: probeAddr, format: FB_FORMAT.rgb565 });
   machine.blit();
 

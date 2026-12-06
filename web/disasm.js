@@ -134,6 +134,13 @@ export function decodeArm(word, pc) {
   if (group === 4) return armBlockTransfer(word, suffix);
   if ((word & 0x0ffffff0) === 0x012fff10) return `bx${suffix} ${regName(word & 0xf)}`;
   if ((word & 0x0ffffff0) === 0x012fff30) return `blx${suffix} ${regName(word & 0xf)}`;
+  if ((word & 0x0fb00ff0) === 0x01000090) {
+    const byte = (word >>> 22) & 1;
+    const rn = (word >>> 16) & 0xf;
+    const rd = (word >>> 12) & 0xf;
+    const rm = word & 0xf;
+    return `swp${byte ? 'b' : ''}${suffix} ${regName(rd)},${regName(rm)},[${regName(rn)}]`;
+  }
   if ((word & 0x0ff00000) === 0x03000000) {
     const imm = (((word >>> 4) & 0xf000) | (word & 0xfff)) >>> 0;
     return `movw${suffix} ${regName((word >>> 12) & 0xf)},#${hexWord(imm)}`;
