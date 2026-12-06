@@ -11,8 +11,12 @@
 //!    `memory`.
 //! 2. `prime_load(ptr, len)` -> 0 on success. Accepts **both** firmware
 //!    containers: the PrimeShim ELF (`armfir.elf`, segments at `0x30600000`)
-//!    and the update image (`HPPrime_OS.img`, XOR-obfuscated payload at
-//!    `0x80000000`). `prime_image_kind()` says which one was loaded and
+//!    and the update image (`HPPrime_OS.img`, mapped at `0x80000000`). The
+//!    `.img` is an unencrypted 86-record G2 (i.MX6ULL Cortex-A7) update
+//!    archive whose Record 0 is a bare-metal G2 OS — a different hardware
+//!    stack from the G1 Besta ELF this HLE targets, so it boots its loader
+//!    only here (docs/evidence/2026-12-06-research-agenda-part2.md §1).
+//!    `prime_image_kind()` says which one was loaded and
 //!    `prime_ram_base()` returns the RAM base for that image.
 //! 3. `prime_dealloc(ptr, len)` to give the staging buffer back.
 //! 4. `prime_run(max_steps)` -> 0 budget reached, 1 fault, 2 no machine.
