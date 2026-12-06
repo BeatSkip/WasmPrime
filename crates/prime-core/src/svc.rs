@@ -3936,6 +3936,18 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             let out = arg(cpu, sp, 4);
             let out_size = arg(cpu, sp, 5);
             let retlen = arg(cpu, sp, 6);
+            // A negative output size (an i32 in the reference's signature) is
+            // primeshim's EINVAL error — `*result = 0`, return 0
+            // (refs/primeshim/src/system_shim.c:1024-1029) — and the guard
+            // this layer needs anyway: read as u32 it is gigabytes, and the
+            // zero-fill would eat them.
+            if (out_size as i32) < 0 {
+                st.last_error = OS_ERR_INVALID_PARAM;
+                if retlen != 0 {
+                    cpu.bus.write32(retlen, 0);
+                }
+                return (0, true);
+            }
             let kind = match st.device_handles.iter().find(|(h, _)| *h == a0) {
                 Some(&(_, kind)) => kind,
                 None => {

@@ -787,6 +787,23 @@ fn deviceiocontrol_answers_the_measured_shapes() {
         0x6e,
         "the invalid handle is reported (OS_ERR_INVALID_HANDLE)"
     );
+
+    // A negative output size (i32) is primeshim's EINVAL error — `*result = 0`,
+    // return 0 (refs/primeshim/src/system_shim.c:1024-1029) — and the guard
+    // that keeps a huge u32 size from zero-filling gigabytes of guest RAM.
+    let retlen_negative = support::scratch(&soc, 34);
+    prefill(&mut soc, retlen_negative, 4);
+    assert_eq!(
+        device_ioctl(&mut soc, h_factory, 0x102, 0, 0, 0, 0xFFFF_FFFF, retlen_negative),
+        0,
+        "a negative output size is the reference's EINVAL error"
+    );
+    assert_eq!(peek32(&soc, retlen_negative), 0);
+    assert_eq!(
+        support::call(&mut soc, GET_LAST_ERROR, [0, 0, 0, 0]),
+        22,
+        "EINVAL (OS_ERR_INVALID_PARAM)"
+    );
 }
 
 /// PrimeU2's CloseHandle shape (the plan's ruling): 1 for a handle it held,
