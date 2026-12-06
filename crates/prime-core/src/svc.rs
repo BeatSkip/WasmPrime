@@ -134,9 +134,17 @@
 //! 0x10038 lcalloc             (n,size) → n*size zeroed bytes
 //! 0x10039 lrealloc            (ptr,size) → resized block, old bytes preserved
 //! 0x1003a _lfree              (ptr) → ptr; last block rolls the bump pointer back
-//! 0x100a5 GetSysTime          (struct*) → struct*, 8 u16 fields (see below)
+//! 0x100a5 GetSysTime          (struct*) → struct*, 8 consecutive u16 fields
+//!                              (2-byte stride), from the feed's rtc_epoch_secs
+//!                              (see below)
 //! 0x100a9 GetLanguageType     () → 1 (English), a plain setting
-//! 0x10119 GetCurrentPathA     () → pointer to "A:\\" (ASCII), stable
+//! 0x100c1 GetMasterIDInfo     (info*) → 0; the 172-byte identity block: version
+//!                              at +0x28, the feed's serial as a string at +0x3a,
+//!                              u16 1s at +0x6e/+0x70
+//! 0x100eb FSGetDiskRoomState  (unk0, info*) → 0; the free u32 at info+52 is
+//!                              the attached workspace's measurement (0 with none)
+//! 0x10119 GetCurrentPathA     () → pointer to the settings' current_path (ASCII),
+//!                              stable
 //! 0x10145 AllocBlock          (size) → same as lmalloc (name-only evidence:
 //!                              the reversed prototype is unknown)
 //! ```
@@ -190,6 +198,9 @@
 //!                              generated 8.3 short name plus the full long
 //!                              name in UTF-16, so what the guest reads back
 //!                              is always a name `Vfs::resolve` accepts.
+//! 0x10277 _wmkdir             (wide path) → 0 / -1: one level in the attached
+//!                              workspace, so the OS's own directory writes
+//!                              survive within a boot
 //! ```
 //!
 //! ## The file table, honestly
@@ -207,10 +218,12 @@
 //! took. The find services answer their error contract (`-1`) instead.
 //!
 //! `GetSysTime` fills the 16-byte struct `{Year,Month,DayOfWeek,Day,Hour,
-//! Minute,Second,Milliseconds}` (all `u16`) from a deterministic virtual clock:
-//! the firmware build date 2025-01-31 12:00:00 plus one millisecond per 1000
-//! executed instructions plus accumulated `OSSleep` time. Deterministic output
-//! keeps traces reproducible; nothing reads the host clock.
+//! Minute,Second,Milliseconds}` — eight *consecutive* `u16` fields, 2-byte
+//! stride, the shape both references define — from a deterministic virtual
+//! clock: the feed's `rtc_epoch_secs` (the firmware build date 2025-01-31
+//! 12:00:00 by default) plus one millisecond per 1000 executed instructions
+//! plus accumulated `OSSleep` time. Deterministic output keeps traces
+//! reproducible; nothing reads the host clock.
 //!
 //! # Reporting
 //!
@@ -292,6 +305,19 @@ const FIND_SFN_BYTES: u32 = 16;
 /// `char*` mirror: `DOS_PATHNAME_MAX` leaves room for any single component
 /// twice over, so the longest workspace name (26 characters) fits easily.
 const FIND_LFN_BYTES: u32 = (DOS_PATHNAME_MAX * 2) as u32;
+/// `MASTER_ID_INFO` block size: 172 bytes (`//length 172`,
+/// refs/primeshim/src/system_shim.c:789; the same size is static-asserted in
+/// refs/primeu2/PrimU/svc_devices.cpp:83).
+const MASTER_ID_SIZE: u32 = 172;
+/// Offset of the version string inside the identity block (`a3`,
+/// refs/primeshim/src/system_shim.c:778).
+const MASTER_ID_VERSION_AT: u32 = 0x28;
+/// Offset of the serial string inside the identity block (`a5`,
+/// refs/primeshim/src/system_shim.c:780).
+const MASTER_ID_SERIAL_AT: u32 = 0x3a;
+/// The version string the reference fills and marks "in use"
+/// (refs/primeshim/src/system_shim.c:793).
+const MASTER_ID_VERSION: &str = "V0.050.640";
 
 /// `THREAD_PRIORITY_NORMAL` (primeu2 common.h).
 const THREAD_PRIORITY_NORMAL: u32 = 8;
@@ -636,10 +662,88 @@ pub fn census_report() -> String {
     out
 }
 
-/// Forget all service state (counters, objects, arena). Call this when a
+/// Forget all service state (counters, objects, arena) and every identity the
+/// caller pushed ([`set_settings`], [`attach_workspace`]). Call this when a
 /// driver boots a second image in the same process without a fresh `Cpu`.
 pub fn reset() {
-    STATE.with(|cell| cell.borrow_mut().clear());
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.clear();
+        st.settings = Settings::default();
+    });
+    WORKSPACE.with(|cell| *cell.borrow_mut() = None);
+}
+
+// ---------------------------------------------------------------------------
+// Machine identity (the feed's half of the service state)
+// ---------------------------------------------------------------------------
+
+/// The machine identity a feed drives: the clock's starting instant, the
+/// master-ID serial, the working directory, and the timer ratio.
+///
+/// Everything here is *input*, pushed before the first instruction
+/// (`Feed::apply_to_svc` → [`set_settings`]); the layer never invents it and
+/// never reads the host for it. [`Default`] is the pinned set
+/// `Feed::default_for_boot()` records, so an unflagged boot and a default-feed
+/// boot answer identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// RTC epoch the guest's clock starts at (epoch seconds, UTC).
+    pub rtc_epoch_secs: u32,
+    /// Master-ID serial the guest reads back.
+    pub serial: u32,
+    /// The guest's working directory (`GetCurrentPathA`), ASCII.
+    pub current_path: &'static str,
+    /// Instructions per tick — the recorded timer ratio. No timer peripheral
+    /// exists yet, so the clock advances by the pinned 1 ms per 1000
+    /// instructions and this field waits for the day one does.
+    pub ticks_per_step: u32,
+}
+
+impl Default for Settings {
+    /// The pinned constants `Feed::default_for_boot()` records: one definition
+    /// in `feed.rs`, reused here, so the defaults and the feed cannot drift.
+    fn default() -> Self {
+        Settings {
+            rtc_epoch_secs: crate::feed::RTC_EPOCH_SECS,
+            serial: crate::feed::SERIAL,
+            current_path: crate::feed::CURRENT_PATH,
+            // One tick per instruction: the identity ratio (feed.rs).
+            ticks_per_step: 1,
+        }
+    }
+}
+
+/// Set the machine identity the service layer answers with.
+///
+/// Cheap and idempotent. Survives the per-boot wipe [`State::sync`] performs —
+/// it is an input to a boot, not output of one, and callers push it before
+/// the first instruction. [`reset`] puts it back to [`Settings::default`].
+pub fn set_settings(s: Settings) {
+    STATE.with(|cell| cell.borrow_mut().settings = s);
+}
+
+/// Does the attached workspace contain directory `dos_path`? False when no
+/// tree is attached — the same honest answer the arms give.
+///
+/// Answered through the public `Vfs` surface only (the parent's listing), so
+/// this adds no new `Vfs` method.
+pub fn workspace_contains_dir(dos_path: &str) -> bool {
+    let Some((parent, name)) = dos_path.rsplit_once('\\') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    WORKSPACE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or(false, |vfs| {
+                vfs.list(&format!("{parent}\\"), name)
+                    .iter()
+                    .any(|entry| entry.is_dir && entry.name_str().eq_ignore_ascii_case(name))
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +879,8 @@ struct State {
     slots: Vec<SlotFill>,
     /// Monotonic call counter, used to order `recent`.
     call_seq: u32,
+    /// Machine identity pushed before the boot (`set_settings`).
+    settings: Settings,
 }
 
 impl State {
@@ -809,12 +915,22 @@ impl State {
             recent: VecDeque::new(),
             slots: Vec::new(),
             call_seq: 0,
+            settings: Settings::default(),
         }
     }
 
     fn clear(&mut self) {
-        let keep_gen = std::mem::replace(self, State::new());
-        self.generation = keep_gen.generation;
+        // The identity inputs — the settings here, the attached workspace in
+        // its own thread-local this type never touches — are pushed *before*
+        // a boot, so a new `Cpu` in the same process must not forget them
+        // (`sync` runs this on the first dispatch, which is exactly when
+        // `Feed::apply_to_svc` has already run). Everything else is per-boot
+        // output and starts empty.
+        let generation = self.generation;
+        let settings = self.settings;
+        *self = State::new();
+        self.generation = generation;
+        self.settings = settings;
     }
 
     fn usage(&self) -> Vec<ServiceUse> {
@@ -1296,6 +1412,7 @@ mod s {
     pub const LFREE: u32 = 0x1003a;
     pub const GET_SYS_TIME: u32 = 0x100a5;
     pub const GET_LANGUAGE_TYPE: u32 = 0x100a9;
+    pub const GET_MASTER_ID_INFO: u32 = 0x100c1;
     pub const GET_CURRENT_PATH_A: u32 = 0x10119;
     pub const ALLOC_BLOCK: u32 = 0x10145;
     // boot-path services discovered by measurement (see the module docs)
@@ -1303,6 +1420,7 @@ mod s {
     pub const AFN_SPLIT: u32 = 0x100c5;
     pub const AFN_MERGE: u32 = 0x100c6;
     pub const AGETCURDIR: u32 = 0x100e3;
+    pub const FS_GET_DISK_ROOM_STATE: u32 = 0x100eb;
     pub const OPEN_FILE: u32 = 0x100ec;
     pub const CLOSE_FILE: u32 = 0x100ef;
     pub const READ_FILE: u32 = 0x100f0;
@@ -1318,6 +1436,7 @@ mod s {
     pub const FIND_NEXT: u32 = 0x10271;
     // stream I/O over the attached workspace VFS
     pub const CREATE_FILE: u32 = 0x102a7;
+    pub const WMKDIR: u32 = 0x10277;
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -1336,27 +1455,6 @@ fn read_cstr(cpu: &mut Cpu, addr: u32, max: usize) -> String {
         out.push(b as u8 as char);
     }
     out
-}
-
-/// Read a NUL-terminated UTF-16LE guest string, bounded by `max` units.
-///
-/// `_wfindfirst`'s pattern argument is a `const UTF16 *`
-/// (refs/primeshim/src/filesystem.c:1023); lossy decoding is deterministic —
-/// the alternative (an error on unpaired surrogates) is a panic vector the
-/// guest should not hold.
-fn read_utf16(cpu: &mut Cpu, addr: u32, max: usize) -> String {
-    if addr == 0 {
-        return String::new();
-    }
-    let mut units = Vec::new();
-    for i in 0..max {
-        let unit = cpu.bus.read16(addr + (i as u32) * 2) & 0xffff;
-        if unit == 0 {
-            break;
-        }
-        units.push(unit as u16);
-    }
-    String::from_utf16_lossy(&units)
 }
 
 /// Write a NUL-terminated guest string, never past `cap` bytes (including the
@@ -1395,6 +1493,63 @@ fn normalise_path(path: &str) -> String {
         out.pop();
     }
     out
+}
+
+// ---- UTF-16 paths and the virtual clock -----------------------------
+
+/// Read a NUL-terminated UTF-16LE guest string (a DOS wide path), bounded by
+/// `max_units` code units. The `_w*` services take wide strings
+/// (refs/primeshim/src/filesystem.c:1007, `_wfindfirst`'s pattern at :1023);
+/// lossy decoding is deterministic — the alternative (an error on unpaired
+/// surrogates) is a panic vector the guest should not hold.
+fn read_utf16(cpu: &mut Cpu, addr: u32, max_units: usize) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        let unit = (cpu.bus.read16(addr + 2 * i as u32) & 0xffff) as u16;
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// The 8 `SystemTime` fields for `epoch_ms` milliseconds since 1970-01-01 UTC.
+///
+/// Pure integer arithmetic — Howard Hinnant's `civil_from_days` — because the
+/// crate allows no calendar crate and no host clock: the same feed must give
+/// the same answers on every host. Day of week follows `tm_wday`
+/// (`localtime`'s convention, Sunday = 0), which is what both references fill
+/// (refs/primeshim/src/system_shim.c:291, refs/primeu2/PrimU/svc_system.cpp:326).
+fn system_time_fields(epoch_ms: u64) -> [u16; 8] {
+    let days = (epoch_ms / 86_400_000) as i64;
+    let secs_of_day = epoch_ms % 86_400_000 / 1000;
+    // civil_from_days: days since 1970-01-01 → (year, month 1..=12, day 1..=31).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);                                  // [0, 146_096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);                // [0, 365]
+    let mp = (5 * doy + 2) / 153;                                     // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1;                           // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };                // [1, 12]
+    let year = year + i64::from(month <= 2);
+    // 1970-01-01 was a Thursday; `tm_wday` numbers Sunday 0.
+    let dow = (days + 4).rem_euclid(7);
+    [
+        year as u16,
+        month as u16,
+        dow as u16,
+        day as u16,
+        (secs_of_day / 3600) as u16,
+        (secs_of_day / 60 % 60) as u16,
+        (secs_of_day % 60) as u16,
+        (epoch_ms % 1000) as u16,
+    ]
 }
 
 // ---- DOS 8.3 name split / merge (refs/primeshim/src/filesystem.c) -------
@@ -2035,34 +2190,99 @@ fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
             if a0 == 0 {
                 return (0, true);
             }
-            // Deterministic virtual clock: firmware build date + one ms per
-            // 1000 instructions + everything spent in OSSleep.
-            let ms = st
-                .slept_ms
-                .saturating_add(cpu.instructions / 1000)
-                % 86_400_000;
-            let secs = ms / 1000;
-            let fields: [u32; 8] = [
-                2025,                                    // Year
-                1,                                       // Month
-                5,                                       // DayOfWeek (Friday)
-                31,                                      // Day
-                (12 + (secs / 3600) % 24) as u32,        // Hour (boot at noon)
-                ((secs / 60) % 60) as u32,               // Minute
-                (secs % 60) as u32,                      // Second
-                (ms % 1000) as u32,                      // Milliseconds
-            ];
+            // Deterministic virtual clock, driven by the feed's identity: the
+            // pinned start instant plus one millisecond per 1000 executed
+            // instructions plus everything spent in OSSleep. Never the host
+            // clock — the same feed gives the same answers on every host.
+            let epoch_ms = st.settings.rtc_epoch_secs as u64 * 1000
+                + st.slept_ms
+                + cpu.instructions / 1000;
+            let fields = system_time_fields(epoch_ms);
+            // `SystemTime` is eight consecutive u16 fields
+            // (refs/primeshim/src/system_shim.c:282): a 2-byte stride. Writing
+            // them at a 4-byte stride used to hand the firmware a garbage
+            // month (0x345f) and a 12,328-word walk of unmapped MMIO.
             for (i, v) in fields.iter().enumerate() {
-                cpu.bus.write16(a0 + 4 * i as u32, *v & 0xffff);
+                cpu.bus.write16(a0 + 2 * i as u32, *v as u32);
             }
             (a0, true)
         }
         s::GET_LANGUAGE_TYPE => (1, true), // English
 
+        // ---- machine identity: what GetMasterIDInfo answers ---------------
+        s::GET_MASTER_ID_INFO => {
+            // The 172-byte packed block both references define: zeroed, then
+            // the version string at +0x28, the serial as a string at +0x3a,
+            // and u16 1s at +0x6e/+0x70; the call returns 0
+            // (refs/primeshim/src/system_shim.c:792 — same offsets in
+            // refs/primeu2/PrimU/svc_devices.cpp:74, which returns the pointer
+            // instead; we follow PrimeShim, the shim that hosted the firmware).
+            // The references hardcode a fabricated serial; ours is the feed's,
+            // so a feed edit changes the identity a replay reproduces.
+            if a0 == 0 {
+                return (0, true);
+            }
+            for off in (0..MASTER_ID_SIZE).step_by(4) {
+                cpu.bus.write32(a0 + off, 0);
+            }
+            write_cstr(cpu, a0 + MASTER_ID_VERSION_AT, MASTER_ID_VERSION, 16);
+            write_cstr(cpu, a0 + MASTER_ID_SERIAL_AT, &st.settings.serial.to_string(), 16);
+            cpu.bus.write16(a0 + 0x6e, 1);
+            cpu.bus.write16(a0 + 0x70, 1);
+            (0, true)
+        }
+
         // ---- filesystem-adjacent path queries -----------------------------
         s::GET_CURRENT_PATH_A => {
-            let addr = st.cstr(cpu, 0x119, "A:\\");
+            // The settings' working directory — the same "A:\" the layer
+            // always answered, now feed-driven. The guest copy is cached per
+            // *content*, so a settings change mid-boot cannot serve the stale
+            // string.
+            let path = st.settings.current_path;
+            let tag =
+                0x119u32 ^ path.bytes().fold(0u32, |h, b| h.wrapping_mul(31) ^ b as u32);
+            let addr = st.cstr(cpu, tag, path);
             (addr, true)
+        }
+
+        // ---- drive state: the attached workspace ---------------------------
+        s::FS_GET_DISK_ROOM_STATE => {
+            // FSGetDiskRoomState(unk0, info): the free-space u32 lands at
+            // info+52 and the call returns 0 (refs/primeshim/src/system_shim.c:862;
+            // refs/primeu2/PrimU/svc_system.cpp:1987 writes 0xffff_ffff there).
+            // The references report host state — statvfs free bytes, or the
+            // "unknown" marker — neither reproducible, so the answer is the
+            // attached workspace's own measurement, and 0 when no tree is
+            // attached: a census boot attaches nothing and must not panic.
+            if a1 != 0 {
+                let drive = st
+                    .settings
+                    .current_path
+                    .as_bytes()
+                    .first()
+                    .copied()
+                    .unwrap_or(b'A');
+                let free =
+                    WORKSPACE.with(|cell| cell.borrow().as_ref().map_or(0, |vfs| vfs.free_space(drive)));
+                cpu.bus.write32(a1 + 52, free);
+            }
+            (0, true)
+        }
+        s::WMKDIR => {
+            // _wmkdir(wide path): create one directory level in the attached
+            // workspace, so the OS's own directory writes survive within the
+            // boot. The references map the VM name onto the host and mkdir
+            // there (refs/primeshim/src/filesystem.c:1007 → :825, which also
+            // creates parents; refs/primeu2/PrimU/svc_filesystem.cpp:144); we
+            // create in the in-RAM tree — DOS one level, as `Vfs::mkdir`
+            // defines — and answer PrimeShim's 0 on success, -1 on failure.
+            // No tree attached: failure, not a panic.
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            let created = WORKSPACE.with(|cell| {
+                let mut ws = cell.borrow_mut();
+                ws.as_mut().map_or(false, |vfs| vfs.mkdir(&path))
+            });
+            (if created { 0 } else { u32::MAX }, true)
         }
 
         // ---- boot-path services, found by measurement ----------------------
@@ -2423,12 +2643,17 @@ pub fn state(number: u32) -> ServiceState {
         s::LFREE => Ported { reference: "refs/primeshim/src/system_shim.c:161 (free; returns the pointer, as primeu2 does)" },
         s::ALLOC_BLOCK => Invented { reference: "refs/primeshim/src/syscall_stubs.c:331 (weak return 0; treated as lmalloc so the caller gets a block)" },
 
-        // ---- time: the clock is virtual and never the host's
-        s::GET_SYS_TIME => Invented { reference: "refs/primeshim/src/system_shim.c:291 (16-byte struct ported; the clock is virtual — build date + 1 ms per 1000 instructions — and never the host clock)" },
+        // ---- time & identity: the clock is virtual, the identity is the feed's
+        s::GET_SYS_TIME => Invented { reference: "refs/primeshim/src/system_shim.c:291 (the 16-byte struct at the reference's 2-byte stride, refs/primeshim/src/system_shim.c:282; the clock is virtual — the feed's rtc_epoch_secs + 1 ms per 1000 instructions — and never the host clock)" },
         s::GET_LANGUAGE_TYPE => Invented { reference: "refs/primeshim/src/syscall_stubs.c:175 (weak return 0; we answer 1 = English)" },
+        s::GET_MASTER_ID_INFO => Invented { reference: "refs/primeshim/src/system_shim.c:792 (the 172-byte shape — version +0x28, serial string +0x3a, u16 1s at +0x6e/+0x70, return 0; the same offsets in refs/primeu2/PrimU/svc_devices.cpp:74 — but both references hardcode a fabricated serial, so ours is the feed's, written as its decimal string)" },
 
         // ---- path queries
-        s::GET_CURRENT_PATH_A => Invented { reference: "refs/primeshim/src/system_shim.c:31 (the reference answers \\\\.\\ARMFIR.ROM; we answer A:\\ so the DOS paths resolve)" },
+        s::GET_CURRENT_PATH_A => Invented { reference: "refs/primeshim/src/system_shim.c:31 (the reference answers \\\\.\\ARMFIR.ROM; we answer the settings' current_path — A:\\ by default — so the DOS paths resolve)" },
+
+        // ---- drive state: the attached workspace's measurement
+        s::FS_GET_DISK_ROOM_STATE => Invented { reference: "refs/primeshim/src/system_shim.c:862 (the u32 lands at info+52 and the call returns 0; the reference reports the host's statvfs free bytes and primeu2 answers 0xffff_ffff — refs/primeu2/PrimU/svc_system.cpp:1987 — neither is reproducible, so the answer is the attached tree's measured free space, 0 with no tree)" },
+        s::WMKDIR => Invented { reference: "refs/primeshim/src/filesystem.c:1007 (the reference mkdirs the mapped host path, parents included; we create one level in the attached workspace VFS, answering 0/-1 as the reference does)" },
 
         // ---- boot-path services, found by measurement
         s::WRITE_COM_DEBUG_MSG => Ported { reference: "refs/primeshim/src/system_shim.c:63 (log the format string, return 0)" },
