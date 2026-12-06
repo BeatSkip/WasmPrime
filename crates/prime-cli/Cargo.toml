@@ -1,0 +1,13 @@
+[package]
+name = "prime-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native harness for the HP Prime emulator core (tracing, debugging, tests)"
+
+[dependencies]
+prime-core = { path = "../prime-core" }
+
+[[bin]]
+name = "prime-run"
+path = "src/main.rs"

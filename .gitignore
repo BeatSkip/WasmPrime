@@ -1,0 +1,25 @@
+# Rust build output
+target/
+**/*.pdb
+**/*.rlib
+**/*.d
+
+# web build artifact — rebuilt by tools/build-web.sh, pin recorded in web/README.md
+web/prime_wasm.wasm
+
+# reference checkouts (cloned by refs/README.md, pinned by commit)
+refs/
+
+# vendor binaries: installers and app packages (see firmware/SHA256SUMS)
+firmware/dist/
+analysis/apk/*/*.so
+analysis/apk/classes.dex
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# large firmware image: hashed in firmware/SHA256SUMS, see firmware/README.md
+firmware/HPPrime_OS.img

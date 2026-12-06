@@ -1,0 +1,12 @@
+[package]
+name = "prime-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly ABI for the HP Prime emulator core (dependency-free, C exports)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+prime-core = { path = "../prime-core" }

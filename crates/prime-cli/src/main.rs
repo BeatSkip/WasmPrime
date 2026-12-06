@@ -1,0 +1,2248 @@
+//! Native harness: boot an HP Prime image, report how far it gets, and explain
+//! *why* it stopped.
+//!
+//! # One-command diagnosis
+//!
+//! ```text
+//! cargo run --release -p prime-cli -- <image> --lenient
+//! ```
+//!
+//! On a fault the harness always prints
+//!
+//! 1. a fault snapshot (kind, pc, opcode, mode, cpsr, r0-r15),
+//!    plus the **stack-pointer watch** — every instruction that changed `r13`
+//!    (`pc`, old, raw new, repaired value, mode) with the first write that left
+//!    DRAM called out, and for a load into sp the address it read and who last
+//!    wrote that address;
+//! 2. a `why:` section that re-runs the machine deterministically and walks the
+//!    definition chain of the value that became `pc` (including the memory read
+//!    and its last writer), and
+//! 3. the last 16 instructions with their real instruction word *and* a decoded
+//!    mnemonic hint.
+//!
+//! Useful switches:
+//!
+//! | flag | meaning |
+//! |------|---------|
+//! | `--regs` | print the register snapshot even when the run stopped normally |
+//! | `--no-why` | skip the provenance pass |
+//! | `--no-gates` | disable the BESTA syscall-gate return model |
+//! | `--no-stack-guard` | reproduce NULL-stack faults (no per-mode sp repair) |
+//! | `--zero-low` | A/B: force low-address reads to 0 (measures the register file) |
+//! | `--no-init-frame` | A/B: boot on an empty stack (no synthesised process frame) |
+//! | `--no-audit` | skip the instruction-set audit pass (it re-runs the image) |
+//! | `--watch REG` | log every write to `sp`, `lr`, `pc` or `r0-r15` |
+//! | `--tail N` | how many trailing instructions to print (default 16 on fault) |
+//! | `--trace N` | print the first N instructions with registers |
+//! | `--trace-all` | dump every instruction to `analysis-trace.txt` |
+//! | `--dump ADDR:LEN` | hex dump of emulated memory (both hex) |
+//!
+//! # Case study: "why is pc 0?"
+//!
+//! The first `pc=0` wall (1,424 instructions, `LeftImage` at `0x00000000`) had
+//! two layers, and both are visible in a single run of this harness:
+//!
+//! 1. **Root cause — the BESTA syscall gate was not modelled.** The firmware
+//!    never inlines a service call: every SDKLIB entry is a 12-byte ARM veneer
+//!    `push {r0}; push {lr}; svc #n`, and the *handler* owns the return
+//!    (`sp += 8`, `pc = lr`). Returning to `pc+4` instead falls into the next
+//!    veneer, so the interpreter walked 461 gates (1,387 of the 1,424
+//!    instructions), leaking 8 bytes of stack per gate, and ended up executing
+//!    unrelated code. See `prime_core::soc` and `prime_core::svc`.
+//! 2. **Immediate cause — a mis-decoded word.** In the code the walk dragged in,
+//!    `ldr r3,[pc,#0x11c]` (`0x4b47` at `0x30800110`) was decoded as `blx r8`
+//!    because the Thumb `0100 1` (LDR literal) group fell through to the
+//!    high-register/BX handler. `r8` had never been written, so the branch
+//!    target was the power-on value 0 → `pc=0`.
+//!
+//! The lesson generalises: `pc=0` is *never* an MMIO or low-register read in
+//! this firmware — it is a register that was never written. The `why:` section
+//! therefore reports, in order:
+//!
+//! * the last control transfer and whether the encoding is even a branch,
+//! * which register supplied the target and the instruction that defined it,
+//! * the memory read behind that definition and who last wrote that address,
+//! * an instruction-set audit (a branch that did not switch ARM/Thumb as its
+//!   encoding demands), and
+//! * stack depth/health (a frame that ran off the stack shows up as `pc` being
+//!   popped from an unwritten slot).
+
+use prime_core::soc::{FaultSnapshot, StopReason};
+use prime_core::{Fault, Soc};
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+
+// ---------------------------------------------------------------------------
+// Minimal decoder: enough to say what an instruction *is* in the fault report.
+// ---------------------------------------------------------------------------
+
+const COND: [&str; 16] = [
+    "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "", "",
+];
+
+#[derive(Default)]
+struct Decoded {
+    hint: String,
+    /// Register whose value becomes pc (indirect branch/call).
+    pc_src: Option<usize>,
+    /// Any kind of control transfer.
+    is_branch: bool,
+    /// Effective address of the memory operand: (addr, size, is_load).
+    mem: Option<(u32, u8, bool)>,
+    /// Destination register of a load (so provenance can follow the value).
+    load_rt: Option<usize>,
+    /// Address the instruction loads `r13` from, when it does.
+    sp_addr: Option<u32>,
+    /// `svc #imm` if this is a service call.
+    svc: Option<u32>,
+    /// Thumb-ness the encoding *requires* after the step (`None` = unchanged).
+    mode_after: Option<bool>,
+}
+
+fn decode(pc: u32, word: u32, wide: bool, thumb: bool, r: &[u32; 16]) -> Decoded {
+    if thumb {
+        if wide {
+            decode_thumb32(pc, word, r)
+        } else {
+            decode_thumb16(pc, word & 0xffff, r)
+        }
+    } else {
+        decode_arm(pc, word, r)
+    }
+}
+
+fn hi(r: &[u32; 16], n: usize) -> u32 {
+    r[n]
+}
+
+fn decode_thumb16(pc: u32, i: u32, r: &[u32; 16]) -> Decoded {
+    let mut d = Decoded { hint: String::new(), ..Default::default() };
+    let rd = (i & 7) as usize;
+    let rn = ((i >> 3) & 7) as usize;
+    let imm5 = (i >> 6) & 0x1f;
+    match i >> 13 {
+        0 => {
+            let kind = match (i >> 11) & 3 {
+                0 => "lsls",
+                1 => "lsrs",
+                2 => "asrs",
+                _ => {
+                    let sub = i & 0x0200 != 0;
+                    d.hint = format!(
+                        "{}s r{},r{},r{}",
+                        if sub { "sub" } else { "add" },
+                        rd,
+                        rn,
+                        (i >> 6) & 7
+                    );
+                    return d;
+                }
+            };
+            d.hint = format!("{kind} r{rd},r{rn},#{imm5}");
+        }
+        1 => {
+            let op = (i >> 11) & 3;
+            let imm = i & 0xff;
+            let name = ["movs", "cmp", "adds", "subs"][op as usize];
+            d.hint = format!("{name} r{rd},#{imm:#x}");
+        }
+        2 => {
+            if i & 0xfc00 == 0x4000 {
+                let ops = [
+                    "ands", "eors", "lsls", "lsrs", "asrs", "adcs", "sbcs", "rors", "tst", "rsbs",
+                    "cmp", "cmn", "orrs", "muls", "bics", "mvns",
+                ];
+                d.hint = format!("{} r{},r{}", ops[((i >> 6) & 0xf) as usize], rd, rn);
+            } else if i & 0xfc00 == 0x4400 {
+                let rm = ((i >> 3) & 0xf) as usize;
+                let rdn = ((i & 7) | ((i >> 4) & 8)) as usize;
+                let op = (i >> 8) & 3;
+                d.hint = match op {
+                    0 => format!("add r{rdn},r{rm}"),
+                    1 => format!("cmp r{rdn},r{rm}"),
+                    2 => format!("mov r{rdn},r{rm}"),
+                    _ => {
+                        d.is_branch = true;
+                        d.pc_src = Some(rm);
+                        d.mode_after = Some(r[rm] & 1 == 1);
+                        if i & 0x80 != 0 {
+                            format!("blx r{rm} -> 0x{:08x}", r[rm])
+                        } else {
+                            format!("bx r{rm} -> 0x{:08x}", r[rm])
+                        }
+                    }
+                };
+                if op == 2 && rdn == 15 {
+                    d.is_branch = true;
+                    d.pc_src = Some(rm);
+                }
+            } else if i & 0xf800 == 0x4800 {
+                // LDR (literal), T1: 01001 Rt imm8
+                let rt = ((i >> 8) & 7) as usize;
+                let addr = ((pc.wrapping_add(4)) & !3).wrapping_add((i & 0xff) * 4);
+                d.hint = format!("ldr r{rt},[pc,#{}]  ; [0x{addr:08x}]", (i & 0xff) * 4);
+                d.mem = Some((addr, 4, true));
+                d.load_rt = Some(rt);
+            } else {
+                d.hint = "? (thumb 010-group)".into();
+            }
+        }
+        3 => {
+            // 0x6xxx: word, 0x7xxx: byte; bit 11 selects load vs store.
+            let base = hi(r, rn);
+            let load = i & 0x0800 != 0;
+            let byte = i & 0x1000 != 0;
+            let off = if byte { (i >> 6) & 0x1f } else { ((i >> 6) & 0x1f) * 4 };
+            let addr = base.wrapping_add(off);
+            d.hint = format!(
+                "{} r{rd},[r{rn},#{}]",
+                match (load, byte) {
+                    (true, false) => "ldr",
+                    (false, false) => "str",
+                    (true, true) => "ldrb",
+                    (false, true) => "strb",
+                },
+                off
+            );
+            d.mem = Some((addr, if byte { 1 } else { 4 }, load));
+            if load {
+                d.load_rt = Some(rd);
+            }
+        }
+        4 => {
+            if i & 0xf000 == 0x8000 {
+                let addr = hi(r, rn).wrapping_add(((i >> 6) & 0x1f) * 2);
+                if i & 0x0800 != 0 {
+                    d.hint = format!("ldrh r{rd},[r{rn},#{}]", ((i >> 6) & 0x1f) * 2);
+                    d.mem = Some((addr, 2, true));
+                    d.load_rt = Some(rd);
+                } else {
+                    d.hint = format!("strh r{rd},[r{rn},#{}]", ((i >> 6) & 0x1f) * 2);
+                    d.mem = Some((addr, 2, false));
+                }
+            } else {
+                let addr = hi(r, 13).wrapping_add((i & 0xff) * 4);
+                if i & 0x0800 != 0 {
+                    d.hint = format!("ldr r{rd},[sp,#{}]", (i & 0xff) * 4);
+                    d.mem = Some((addr, 4, true));
+                    d.load_rt = Some(rd);
+                } else {
+                    d.hint = format!("str r{rd},[sp,#{}]", (i & 0xff) * 4);
+                    d.mem = Some((addr, 4, false));
+                }
+            }
+        }
+        5 => {
+            if i & 0xff00 == 0xb000 {
+                let sub = i & 0x80 != 0;
+                d.hint = format!("{} sp,#{}", if sub { "sub" } else { "add" }, (i & 0x7f) * 4);
+            } else if i & 0xfe00 == 0xb400 || i & 0xfe00 == 0xbc00 {
+                let list = i & 0xff;
+                let extra = i & 0x0100 != 0;
+                let push = i & 0x0800 == 0;
+                let mut names = String::new();
+                for bit in 0..8 {
+                    if list & (1 << bit) != 0 {
+                        names.push_str(&format!("r{bit},"));
+                    }
+                }
+                if extra {
+                    names.push_str(if push { "lr," } else { "pc," });
+                }
+                names.pop();
+                d.hint = format!("{} {{{names}}}", if push { "push" } else { "pop" });
+                if push && extra {
+                    d.pc_src = Some(14);
+                }
+                if !push && extra {
+                    d.is_branch = true;
+                    d.mem = Some((hi(r, 13).wrapping_add(4 * list.count_ones()), 4, true));
+                }
+                if !push && list & (1 << 13) != 0 {
+                    let before = (list & 0x1fff).count_ones();
+                    d.sp_addr = Some(hi(r, 13).wrapping_add(4 * before));
+                }
+            } else if i & 0xff00 == 0xbf00 {
+                if i & 0xf == 0 {
+                    d.hint = "nop".into();
+                } else {
+                    d.hint = "it".into();
+                }
+            } else {
+                d.hint = "? (thumb misc)".into();
+            }
+        }
+        6 => {
+            if i & 0xf000 == 0xd000 {
+                if i & 0x0f00 == 0x0f00 {
+                    let n = i & 0xff;
+                    d.hint = format!("svc #{n:#x}");
+                    d.svc = Some(n);
+                } else if i & 0x0f00 == 0x0e00 {
+                    d.hint = format!("udf #{}", i & 0xff);
+                } else {
+                    let cond = ((i >> 8) & 0xf) as usize;
+                    let off = ((((i & 0xff) as i32) << 1) << 23) >> 23;
+                    let target = pc.wrapping_add(4).wrapping_add(off as u32);
+                    d.hint = format!("b{} 0x{target:08x}", COND[cond]);
+                    d.is_branch = true;
+                }
+            } else {
+                let load = i & 0x0800 != 0;
+                let mut names = String::new();
+                for bit in 0..8 {
+                    if i & (1 << bit) != 0 {
+                        names.push_str(&format!("r{bit},"));
+                    }
+                }
+                names.pop();
+                d.hint = format!("{} r{rn}!,{{{names}}}", if load { "ldmia" } else { "stmia" });
+            }
+        }
+        _ => {
+            if i & 0xf800 == 0xe000 {
+                let imm = (((i & 0x7ff) as i32) << 1) as i32;
+                let off = (imm << 20) >> 20;
+                let target = pc.wrapping_add(4).wrapping_add(off as u32);
+                d.hint = format!("b 0x{target:08x}");
+                d.is_branch = true;
+            } else {
+                d.hint = "?".into();
+            }
+        }
+    }
+    d
+}
+
+fn decode_thumb32(pc: u32, word: u32, r: &[u32; 16]) -> Decoded {
+    let hw1 = word >> 16;
+    let hw2 = word & 0xffff;
+    let mut d = Decoded { hint: String::new(), ..Default::default() };
+    let rn = (hw1 & 0xf) as usize;
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    // BL / BLX (T1)
+    if (hw1 >> 11) == 0b11110 && (hw2 & 0xc000) == 0xc000 {
+        let link_arm = hw2 & 0x1000 == 0;
+        let s = (hw1 >> 10) & 1;
+        let j1 = (hw2 >> 13) & 1;
+        let j2 = (hw2 >> 11) & 1;
+        let i1 = (1 ^ (j1 ^ s)) & 1;
+        let i2 = (1 ^ (j2 ^ s)) & 1;
+        let imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3ff) << 12) | ((hw2 & 0x7ff) << 1);
+        let off = ((imm << 7) as i32) >> 7;
+        let target = pc.wrapping_add(4).wrapping_add(off as u32);
+        d.hint = format!(
+            "{} 0x{target:08x}{}",
+            if link_arm { "blx" } else { "bl" },
+            if link_arm { "  (enters arm)" } else { "" }
+        );
+        d.is_branch = true;
+        if link_arm {
+            d.mode_after = Some(false);
+        }
+        return d;
+    }
+    // B.W (T3/T4)
+    if (hw1 & 0xf800) == 0xf000 && (hw2 & 0x8000) != 0 && (hw2 & 0xd000) == 0x8000 {
+        let cond = ((hw1 >> 6) & 0xf) as usize;
+        let s = (hw1 >> 10) & 1;
+        let j1 = (hw2 >> 13) & 1;
+        let j2 = (hw2 >> 11) & 1;
+        let i1 = (1 ^ (j1 ^ s)) & 1;
+        let i2 = (1 ^ (j2 ^ s)) & 1;
+        let imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1);
+        let off = ((imm << 7) as i32) >> 7;
+        let target = pc.wrapping_add(4).wrapping_add(off as u32);
+        d.hint = format!("b{} 0x{target:08x}", if cond == 0xe { "" } else { COND[cond] });
+        d.is_branch = true;
+        return d;
+    }
+    let full = word;
+    // load/store single (T3 imm12 / T4 imm8)
+    if (full & 0xfe00_0000) == 0xf800_0000 {
+        let load = hw1 & 0x0010 != 0;
+        let size = match (hw1 >> 5) & 7 {
+            0 => 1,
+            1 => 2,
+            _ => 4,
+        };
+        if load {
+            d.load_rt = Some(rd);
+        }
+        if hw1 & 0x0200 == 0 {
+            let addr = hi(r, rn).wrapping_add(hw2 & 0xfff);
+            d.hint = format!(
+                "{} r{rd},[r{rn},#{}]",
+                if load { "ldr" } else { "str" },
+                hw2 & 0xfff
+            );
+            d.mem = Some((addr, size, load));
+        } else {
+            d.hint = format!("{} r{rd},[r{rn},r{}]", if load { "ldr" } else { "str" }, hw2 & 0xf);
+        }
+        return d;
+    }
+    if (full & 0xfe00_0000) == 0xe800_0000 {
+        d.hint = "ldm/stm/dual/exclusive".into();
+        return d;
+    }
+    if hw1 & 0xfb00 == 0xf200 {
+        d.hint = if hw1 & 0x0080 != 0 { "movt".into() } else { "movw".into() };
+        return d;
+    }
+    if hw1 & 0xfb00 == 0xf100 {
+        d.hint = format!("add/sub.w r{rd},r{rn},#imm");
+        return d;
+    }
+    d.hint = format!("? (thumb32 {full:08x})");
+    d
+}
+
+fn decode_arm(pc: u32, ins: u32, r: &[u32; 16]) -> Decoded {
+    let cond = (ins >> 28) as usize;
+    let sfx = if cond == 0xe { "" } else { COND[cond] };
+    let mut d = Decoded { hint: String::new(), ..Default::default() };
+    if ins & 0x0fff_fff0 == 0x012f_ff10 {
+        let rm = (ins & 0xf) as usize;
+        d.hint = format!("bx{sfx} r{rm} -> 0x{:08x}", hi(r, rm));
+        d.is_branch = true;
+        d.pc_src = Some(rm);
+        // A conditional BX only switches state when its condition passes, and
+        // this pass has no cpsr: leave the mode unknown rather than guessing,
+        // otherwise every not-taken `bxeq` reads as a wrong-state run.
+        if cond == 0xe {
+            d.mode_after = Some(hi(r, rm) & 1 == 1);
+        }
+        return d;
+    }
+    if ins & 0x0fff_fff0 == 0x012f_ff30 {
+        let rm = (ins & 0xf) as usize;
+        d.hint = format!("blx{sfx} r{rm} -> 0x{:08x}", hi(r, rm));
+        d.is_branch = true;
+        d.pc_src = Some(rm);
+        if cond == 0xe {
+            d.mode_after = Some(hi(r, rm) & 1 == 1);
+        }
+        return d;
+    }
+    if ins & 0x0f00_0000 == 0x0f00_0000 {
+        d.hint = format!("svc{sfx} #{:#x}", ins & 0x00ff_ffff);
+        d.svc = Some(ins & 0x00ff_ffff);
+        return d;
+    }
+    // BLX (immediate): cond=1111, bits 27..25 = 101. Always enters Thumb.
+    if (ins >> 25) & 0x7f == 0b1111_101 {
+        let off = (((ins & 0x00ff_ffff) << 2) as i32) << 6 >> 6;
+        let target = pc.wrapping_add(8).wrapping_add(off as u32);
+        d.hint = format!("blx 0x{target:08x}  (enters thumb)");
+        d.is_branch = true;
+        d.mode_after = Some(true);
+        return d;
+    }
+    // B / BL
+    if ins & 0x0e00_0000 == 0x0a00_0000 {
+        let link = ins & 0x0100_0000 != 0;
+        let off = (((ins & 0x00ff_ffff) << 2) as i32) << 6 >> 6;
+        let target = pc.wrapping_add(8).wrapping_add(off as u32);
+        d.hint = format!("{}{sfx} 0x{target:08x}", if link { "bl" } else { "b" });
+        d.is_branch = true;
+        return d;
+    }
+    // push/pop (STMDB sp! / LDMIA sp!)
+    if ins & 0xffff_0000 == 0xe92d_0000 || ins & 0xffff_0000 == 0xe8bd_0000 {
+        let load = ins & 0x0010_0000 != 0;
+        let list = ins & 0xffff;
+        let count = list.count_ones() * 4;
+        let sp = hi(r, 13);
+        let mut names = String::new();
+        for bit in 0..16 {
+            if list & (1 << bit) != 0 {
+                names.push_str(&format!("r{bit},"));
+            }
+        }
+        names.pop();
+        d.hint = format!("{} {{{names}}}", if load { "pop" } else { "push" });
+        if load && list & 0x8000 != 0 {
+            let mut a = sp;
+            for bit in 0..15 {
+                if list & (1 << bit) != 0 {
+                    a = a.wrapping_add(4);
+                }
+            }
+            d.is_branch = true;
+            d.mem = Some((a, 4, true));
+        }
+        if !load && list & 0x4000 != 0 {
+            d.pc_src = Some(14);
+        }
+        let _ = count;
+        return d;
+    }
+    // LDM/STM
+    if ins & 0x0e00_0000 == 0x0800_0000 {
+        let load = ins & 0x0010_0000 != 0;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let list = ins & 0xffff;
+        let base = hi(r, rn);
+        let pre = ins & 0x0100_0000 != 0;
+        let mut addr = if pre {
+            base.wrapping_add(4)
+        } else {
+            base
+        };
+        let mut pc_from_mem = None;
+        let mut sp_from_mem = None;
+        for bit in 0..16 {
+            if list & (1 << bit) != 0 {
+                if bit == 15 && load {
+                    pc_from_mem = Some(addr);
+                }
+                if bit == 13 && load {
+                    sp_from_mem = Some(addr);
+                }
+                addr = addr.wrapping_add(4);
+            }
+        }
+        d.sp_addr = sp_from_mem;
+        d.hint = format!(
+            "{} rn=r{rn} list={list:#06x}",
+            if load { "ldm" } else { "stm" }
+        );
+        if load {
+            if let Some(a) = pc_from_mem {
+                d.is_branch = true;
+                d.mem = Some((a, 4, true));
+            }
+        }
+        return d;
+    }
+    // single data transfer
+    if ins & 0x0c00_0000 == 0x0400_0000 {
+        let load = ins & 0x0010_0000 != 0;
+        let byte = ins & 0x0040_0000 != 0;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let rd = ((ins >> 12) & 0xf) as usize;
+        let up = ins & 0x0080_0000 != 0;
+        let pre = ins & 0x0100_0000 != 0;
+        let imm = ins & 0xfff;
+        let base = hi(r, rn);
+        let addr = if up {
+            base.wrapping_add(imm)
+        } else {
+            base.wrapping_sub(imm)
+        };
+        let ea = if pre { addr } else { base };
+        d.hint = format!(
+            "{} r{rd},[r{rn},#{}]",
+            if byte {
+                if load { "ldrb" } else { "strb" }
+            } else if load {
+                "ldr"
+            } else {
+                "str"
+            },
+            if up { imm as i32 } else { -(imm as i32) }
+        );
+        d.mem = Some((ea, if byte { 1 } else { 4 }, load));
+        if load {
+            d.load_rt = Some(rd);
+            if rd == 13 {
+                d.sp_addr = Some(ea);
+            }
+            if rd == 15 {
+                d.is_branch = true;
+            }
+        }
+        return d;
+    }
+    // multiply / multiply-accumulate (`mul rd, rm, rs`)
+    if ins & 0x0fc0_00f0 == 0x0000_0090 {
+        let acc = ins & 0x0020_0000 != 0;
+        let rd = ((ins >> 16) & 0xf) as usize;
+        let rn = ((ins >> 12) & 0xf) as usize;
+        let rs = ((ins >> 8) & 0xf) as usize;
+        let rm = (ins & 0xf) as usize;
+        d.hint = if acc {
+            format!("mla{sfx} r{rd},r{rm},r{rs},r{rn}")
+        } else {
+            format!("mul{sfx} r{rd},r{rm},r{rs}")
+        };
+        return d;
+    }
+    // halfword / signed byte transfers (they hide in the data-processing hole)
+    if ins & 0x0e00_0090 == 0x0000_0090 {
+        let pre = ins & 0x0100_0000 != 0;
+        let up = ins & 0x0080_0000 != 0;
+        let load = ins & 0x0010_0000 != 0;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let rd = ((ins >> 12) & 0xf) as usize;
+        let op = (ins >> 5) & 3;
+        // For the extra load/store group bit 22 is *immediate* (the opposite of
+        // the word/byte group's bit 25), which is easy to get backwards.
+        let reg_off = ins & 0x0040_0000 == 0;
+        let off = ((ins >> 4) & 0xf0) | (ins & 0xf);
+        let name = match (op, load) {
+            (1, true) => "ldrh",
+            (1, false) => "strh",
+            (2, true) => "ldrsb",
+            (2, false) => "ldrd",
+            (3, true) => "ldrsh",
+            _ => "ldr??",
+        };
+        let base = hi(r, rn);
+        let ea = if up {
+            base.wrapping_add(off)
+        } else {
+            base.wrapping_sub(off)
+        };
+        let operand = if reg_off {
+            if up {
+                format!(",r{}", ins & 0xf)
+            } else {
+                format!(",-r{}", ins & 0xf)
+            }
+        } else if off == 0 {
+            String::new()
+        } else {
+            format!(",#{}{off}", if up { "" } else { "-" })
+        };
+        d.hint = format!(
+            "{name}{sfx} r{rd},[r{rn}{operand}]{}",
+            if pre { "" } else { "!" }
+        );
+        if load {
+            d.mem = Some((ea, if op == 1 { 2 } else { 1 }, true));
+            d.load_rt = Some(rd);
+            if rd == 15 {
+                d.is_branch = true;
+            }
+        }
+        return d;
+    }
+    // data processing
+    if ins & 0x0c00_0000 == 0 {
+        let imm = ins & 0x0200_0000 != 0;
+        let opc = (ins >> 21) & 0xf;
+        let names = [
+            "and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc", "tst", "teq", "cmp", "cmn",
+            "orr", "mov", "bic", "mvn",
+        ];
+        let rd = ((ins >> 12) & 0xf) as usize;
+        let rn = ((ins >> 16) & 0xf) as usize;
+        let operand2 = ins & 0xfff;
+        let name = names[opc as usize];
+        let no_rn = matches!(opc, 8..=11 | 13 | 15);
+        let sets = ins & 0x0010_0000 != 0;
+        let s_suffix = if sets && !no_rn { "s" } else { "" };
+        let rm = operand2 & 0xf;
+        let operand = if imm {
+            // imm8 rotated right by 2*rot
+            let rot = ((operand2 >> 8) & 0xf) * 2;
+            let value = (operand2 & 0xff).rotate_right(rot);
+            format!("#{value:#x}")
+        } else if operand2 & 0x10 == 0 {
+            let kind = (operand2 >> 5) & 3;
+            let amount = (operand2 >> 7) & 0x1f;
+            let kind = ["lsl", "lsr", "asr", "ror"][kind as usize];
+            if amount == 0 && kind == "lsl" {
+                format!("r{rm}")
+            } else {
+                format!("r{rm},{kind} #{amount}")
+            }
+        } else {
+            let kind = (operand2 >> 5) & 3;
+            let kind = ["lsl", "lsr", "asr", "ror"][kind as usize];
+            format!("r{rm},{kind} r{}", (operand2 >> 8) & 0xf)
+        };
+        d.hint = if no_rn {
+            format!("{name}{sfx}{s_suffix} r{rd},{operand}")
+        } else {
+            format!("{name}{sfx}{s_suffix} r{rd},r{rn},{operand}")
+        };
+        if rd == 15 && matches!(opc, 12 | 13 | 14 | 4 | 2 | 0 | 1) {
+            d.is_branch = true;
+            if !imm {
+                d.pc_src = Some((operand2 & 0xf) as usize);
+            }
+        }
+        return d;
+    }
+    d.hint = format!("? (arm {ins:08x})");
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn in_image(soc: &Soc, addr: u32) -> bool {
+    let delta = addr.wrapping_sub(soc.cpu.bus.base) as usize;
+    delta < soc.cpu.image_end.wrapping_sub(soc.cpu.bus.base) as usize
+}
+
+/// Read the full instruction word at `pc` (16-bit word is returned unshifted).
+fn fetch(soc: &mut Soc, pc: u32, thumb: bool) -> (u32, bool) {
+    if !in_image(soc, pc) {
+        return (0, false);
+    }
+    if thumb {
+        let hw1 = soc.cpu.bus.read16(pc) & 0xffff;
+        if (hw1 >> 11) == 0b11101 || (hw1 >> 11) == 0b11110 || (hw1 >> 11) == 0b11111 {
+            let hw2 = soc.cpu.bus.read16(pc.wrapping_add(2)) & 0xffff;
+            ((hw1 << 16) | hw2, true)
+        } else {
+            (hw1, false)
+        }
+    } else {
+        (soc.cpu.bus.read32(pc), false)
+    }
+}
+
+fn hex(v: u32) -> String {
+    format!("0x{v:08x}")
+}
+
+/// Format an instruction word: 8 digits unless it is a 16-bit Thumb encoding.
+fn fmt_word(word: u32, thumb: bool, wide: bool) -> String {
+    if thumb && !wide {
+        format!("0x{:04x}", word & 0xffff)
+    } else {
+        format!("0x{word:08x}")
+    }
+}
+
+fn where_is(soc: &Soc, v: u32) -> &'static str {
+    if v < prime_core::bus::LOW_WINDOW {
+        "low-reg"
+    } else if in_image(soc, v) {
+        "image"
+    } else {
+        let delta = v.wrapping_sub(soc.cpu.bus.base) as usize;
+        if delta < soc.cpu.bus.ram.len() {
+            "ram"
+        } else {
+            "unmapped"
+        }
+    }
+}
+
+fn print_snapshot(soc: &Soc, snap: &FaultSnapshot, title: &str, stop: &StopReason) {
+    println!("{title}");
+    match stop {
+        StopReason::Budget => println!("  stop       : instruction budget reached"),
+        StopReason::Fault(Fault::Unimplemented { pc, opcode, thumb, note }) => {
+            println!("  kind       : Unimplemented ({note})");
+            println!("  pc         : 0x{pc:08x}   opcode 0x{opcode:08x} ({})", if *thumb { "thumb" } else { "arm" });
+        }
+        StopReason::Fault(Fault::LeftImage { pc, reason }) => {
+            println!("  kind       : LeftImage ({reason})");
+            println!("  pc         : 0x{pc:08x}");
+        }
+    }
+    println!(
+        "  mode       : {}  thumb={}  cpsr=0x{:08x}  flags={}  irq={} fiq={}",
+        snap.mode_name(),
+        if snap.thumb { "true" } else { "false" },
+        snap.cpsr,
+        snap.flags(),
+        if snap.cpsr & (1 << 7) != 0 { "masked" } else { "open" },
+        if snap.cpsr & (1 << 6) != 0 { "masked" } else { "open" },
+    );
+    if snap.opcode != 0 || in_image(soc, snap.pc) {
+        println!(
+            "  opcode     : 0x{:08x} ({} bytes)",
+            snap.opcode,
+            if snap.opcode_16 { 2 } else { 4 }
+        );
+    } else {
+        println!("  opcode     : none — pc 0x{:08x} is outside the image", snap.pc);
+    }
+    println!("  steps      : {}", snap.steps);
+    println!("  registers  :");
+    for row in 0..4 {
+        let mut line = String::from("   ");
+        for col in 0..4 {
+            let n = row * 4 + col;
+            line.push_str(&format!(" r{:<2}={:>10}", n, hex(snap.r[n])));
+        }
+        println!("{line}");
+    }
+    println!(
+        "    sp ={}  lr ={}  pc ={}",
+        hex(snap.r[13]),
+        hex(snap.r[14]),
+        hex(snap.r[15])
+    );
+    // Annotations: which registers point where.
+    let mut notes = Vec::new();
+    for n in 0..13 {
+        let v = snap.r[n];
+        if v == 0 {
+            continue;
+        }
+        if v < prime_core::bus::LOW_WINDOW {
+            notes.push(format!("r{n}->low {v:#06x}"));
+        }
+    }
+    if notes.len() > 6 {
+        notes.truncate(6);
+    }
+    if in_image(soc, snap.r[13]) || (snap.r[13] & 3) == 0 {
+        notes.push(format!("sp->{}", where_is(soc, snap.r[13])));
+    }
+    if snap.r[14] != 0 {
+        notes.push(format!("lr->{}", where_is(soc, snap.r[14])));
+    }
+    if !notes.is_empty() {
+        println!("  pointers   : {}", notes.join("  "));
+    }
+}
+
+/// Which way round the core is confused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrongClass {
+    /// ARM state, but the words are Thumb-encoded.
+    ArmExecutingThumb,
+    /// Thumb state, but the words are ARM-encoded.
+    ThumbExecutingArm,
+}
+
+impl WrongClass {
+    fn of(expected_thumb: bool) -> Self {
+        if expected_thumb {
+            // The encoding wanted Thumb; we stayed in ARM.
+            WrongClass::ArmExecutingThumb
+        } else {
+            WrongClass::ThumbExecutingArm
+        }
+    }
+
+}
+
+#[derive(Clone)]
+struct AuditSite {
+    steps: u64,
+    pc: u32,
+    word: u32,
+    wide: bool,
+    thumb: bool,
+    hint: String,
+    expected_thumb: bool,
+    actual_thumb: bool,
+}
+
+/// Instruction-set audit: how much of the run executed in a state its encoding
+/// did not ask for.
+///
+/// This is the regression signal for mode-switching fixes: a correct core keeps
+/// it at 0. It walks the machine exactly like [`Soc::run`] (same options, fresh
+/// boot) and classifies every instruction:
+///
+/// * a branch whose encoding demands a mode the core did not enter starts a
+///   "wrong state" window;
+/// * every instruction executed inside that window is counted;
+/// * a later correct mode switch (or a hardware exception) closes the window.
+///
+/// A pc that is not 4-byte aligned while in ARM state is also treated as proof
+/// of the wrong state, because ARM cannot execute there at all.
+fn audit_pass(
+    image: &[u8],
+    max_steps: u64,
+    lenient: bool,
+    gates: bool,
+    stack_guard: bool,
+    zero_low: bool,
+    entry: Option<u32>,
+    force_thumb: bool,
+) -> Option<AuditReport> {
+    let mut soc = Soc::boot(image).ok()?;
+    soc.cpu.lenient = lenient;
+    soc.besta_gates = gates;
+    soc.stack_guard = stack_guard;
+    soc.cpu.bus.low_reads_zero = zero_low;
+    prime_core::svc::set_gate_return(gates);
+    if let Some(e) = entry {
+        soc.cpu.r[15] = e;
+    }
+    if force_thumb {
+        soc.cpu.cpsr |= 1 << 5;
+    }
+
+    let mut report = AuditReport::default();
+    let mut wrong: Option<WrongClass> = None;
+    let mut steps = 0u64;
+    while steps < max_steps {
+        let thumb = soc.cpu.thumb();
+        let pc = soc.cpu.r[15] & if thumb { !1u32 } else { !3u32 };
+        let (word, wide) = fetch(&mut soc, pc, thumb);
+        let d = decode(pc, word, wide, thumb, &soc.cpu.r);
+        let step_no = soc.cpu.instructions;
+
+        // Un-aligned ARM pc is impossible: the code there cannot be ARM.
+        if !thumb && pc & 3 != 0 && wrong != Some(WrongClass::ArmExecutingThumb) {
+            wrong = Some(WrongClass::ArmExecutingThumb);
+            report.sites.push(AuditSite {
+                steps: step_no,
+                pc,
+                word,
+                wide,
+                thumb,
+                hint: "pc is not 4-byte aligned but the core is in ARM state".into(),
+                expected_thumb: true,
+                actual_thumb: false,
+            });
+        }
+
+        report.executed += 1;
+        if let Some(class) = wrong {
+            match class {
+                WrongClass::ArmExecutingThumb => report.wrong_arm += 1,
+                WrongClass::ThumbExecutingArm => report.wrong_thumb += 1,
+            }
+            if report.first_wrong.is_none() {
+                report.first_wrong = Some((step_no, pc));
+            }
+            report.last_wrong = Some((step_no, pc));
+        }
+
+        let exception_before = soc.cpu.last_exception;
+        if soc.step().is_err() {
+            break;
+        }
+        steps += 1;
+        let entered_exception = soc.cpu.last_exception != exception_before;
+        if let Some(expected) = d.mode_after {
+            let actual = soc.cpu.thumb();
+            if expected != actual {
+                report.mismatches += 1;
+                if report.sites.len() < 16 {
+                    report.sites.push(AuditSite {
+                        steps: step_no,
+                        pc,
+                        word,
+                        wide,
+                        thumb,
+                        hint: d.hint.clone(),
+                        expected_thumb: expected,
+                        actual_thumb: actual,
+                    });
+                }
+                wrong = Some(WrongClass::of(expected));
+            } else {
+                // The encoding asked for a mode and got it: state is consistent.
+                wrong = None;
+            }
+        } else if entered_exception {
+            // Hardware switched mode; trust it until proven otherwise.
+            wrong = None;
+        }
+    }
+    report.ran = steps;
+    report.undecoded = soc.cpu.skipped.len();
+    Some(report)
+}
+
+#[derive(Clone, Default)]
+struct AuditReport {
+    /// Instructions executed by the audit pass.
+    executed: u64,
+    ran: u64,
+    /// Words the core could not decode (lenient mode skipped them): the
+    /// "data executed as code" signal.
+    undecoded: usize,
+    wrong_arm: u64,
+    wrong_thumb: u64,
+    mismatches: u64,
+    first_wrong: Option<(u64, u32)>,
+    last_wrong: Option<(u64, u32)>,
+    sites: Vec<AuditSite>,
+}
+
+fn print_audit(a: &AuditReport) {
+    let wrong = a.wrong_arm + a.wrong_thumb;
+    println!("\n=== INSTRUCTION-SET AUDIT ========================================");
+    println!("  executed     : {} instructions ({} stepped)", a.executed, a.ran);
+    println!(
+        "  undecoded    : {} word(s) skipped by lenient mode (data executed as code / missing encodings)",
+        a.undecoded
+    );
+    if wrong == 0 {
+        println!("  wrong state  : 0 — every instruction executed in the state its encoder intended");
+        println!("  verdict      : CLEAN (regression signal for mode-switch fixes)");
+        return;
+    }
+    let pct = if a.executed == 0 {
+        0.0
+    } else {
+        100.0 * wrong as f64 / a.executed as f64
+    };
+    println!(
+        "  wrong state  : {wrong} of {} instructions ({pct:.1}%)",
+        a.executed
+    );
+    println!(
+        "                 arm-executing-thumb={}  thumb-executing-arm={}",
+        a.wrong_arm, a.wrong_thumb
+    );
+    if let Some((step, pc)) = a.first_wrong {
+        println!("  first wrong  : step {step} pc=0x{pc:08x}");
+    }
+    if let Some((step, pc)) = a.last_wrong {
+        println!("  last wrong   : step {step} pc=0x{pc:08x}");
+    }
+    println!("  bad switches : {}", a.mismatches);
+    for s in &a.sites {
+        println!(
+            "    step {:>6} pc=0x{:08x} {:<10} {} {}",
+            s.steps,
+            s.pc,
+            fmt_word(s.word, s.thumb, s.wide),
+            if s.thumb { "T" } else { "A" },
+            s.hint
+        );
+        println!(
+            "      encoding requires {} state, the core {}{} state",
+            if s.expected_thumb { "thumb" } else { "arm" },
+            if s.actual_thumb == s.expected_thumb {
+                "was already in"
+            } else {
+                "stayed in"
+            },
+            match (s.actual_thumb, s.expected_thumb) {
+                (false, true) => " arm",
+                (true, false) => " thumb",
+                _ => "",
+            }
+        );
+    }
+    println!(
+        "  verdict      : THE CORE IS MIXING INSTRUCTION SETS — any pc=0 after this point can be\n\
+         \x20                downstream of it; fix the switch above and expect this count to drop to 0."
+    );
+}
+
+
+/// Smallest period that repeats to the end of `pcs`, with at least two full
+/// cycles behind it. Returns `(period, complete_cycles)`.
+fn detect_loop(pcs: &[u32]) -> Option<(usize, usize)> {
+    let n = pcs.len();
+    for p in 1..=n / 3 {
+        let mut matched = 0usize;
+        let mut i = n;
+        while i > p {
+            if pcs[i - 1] != pcs[i - 1 - p] {
+                break;
+            }
+            matched += 1;
+            i -= 1;
+        }
+        if matched >= 2 * p {
+            return Some((p, matched / p));
+        }
+    }
+    None
+}
+
+/// Where a non-faulting run ends up: a spin loop, a budget, or real progress.
+///
+/// A run that stops without a fault is the normal case now, and "4,000,000
+/// instructions" says nothing on its own — it can mean the OS booted and is
+/// idle, or that it is stuck on a device read that always returns 0. The loop
+/// period is the difference between those two, so it belongs in the report.
+fn print_wall(soc: &mut Soc, report: &prime_core::RunReport) {
+    println!("\n=== WHERE THE RUN ENDED ==========================================");
+    println!(
+        "  stop        : {} at pc=0x{:08x} after {} instructions",
+        match &report.stop {
+            StopReason::Budget => "instruction budget reached (no fault)".to_string(),
+            StopReason::Fault(f) => format!("fault: {f:?}"),
+        },
+        report.pc,
+        report.steps
+    );
+    if let Some((pc, id)) = report.svc_last {
+        println!("  last svc    : #0x{id:05x} from pc=0x{pc:08x}");
+    }
+    if !report.svc_by_id.is_empty() {
+        let list: Vec<String> = report
+            .svc_by_id
+            .iter()
+            .take(6)
+            .map(|(id, n)| format!("#0x{id:05x} x{n}"))
+            .collect();
+        println!("  services    : {} retired  [{}]", report.svc_total, list.join(", "));
+    }
+
+    let tail = soc.cpu.tail.clone();
+    let pcs: Vec<u32> = tail.iter().map(|(pc, _)| *pc).collect();
+    match detect_loop(&pcs) {
+        Some((period, cycles)) => {
+            let start = pcs.len() - period;
+            println!(
+                "  verdict     : REPEATING PATTERN — the last {} instructions are {} complete cycle(s) of {}",
+                pcs.len(),
+                cycles,
+                period
+            );
+            println!(
+                "                (a caller that invokes the same routine twice looks like this too;
+                                  the proof of a stuck run is re-running with a bigger --steps and
+                                  seeing the same pc, service mix and MMIO set)"
+            );
+            println!("  loop body   :");
+            let mut seen: Vec<u32> = Vec::new();
+            for pc in &pcs[start..] {
+                if seen.contains(pc) {
+                    continue;
+                }
+                seen.push(*pc);
+            }
+            for pc in seen.iter().take(16) {
+                let w32 = if in_image(soc, *pc) { soc.cpu.bus.read32(*pc) } else { 0 };
+                let stored = tail
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p == pc)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(0);
+                let thumb = w32 != stored;
+                let (word, wide) = fetch(soc, *pc, thumb);
+                let word = if word == 0 { stored } else { word };
+                let d = decode(*pc, word, wide, thumb, &soc.cpu.r);
+                println!(
+                    "    0x{pc:08x} {:<10} {}  {}",
+                    fmt_word(word, thumb, wide),
+                    if thumb { "T" } else { "A" },
+                    d.hint
+                );
+            }
+            // What the loop is waiting on, if anything.
+            let polls: Vec<String> = report
+                .first_mmio
+                .iter()
+                .filter(|t| seen.contains(&t.pc))
+                .take(6)
+                .map(|t| format!("0x{:08x}@0x{:08x}", t.addr, t.pc))
+                .collect();
+            if !polls.is_empty() {
+                println!("  loop polls  : {}", polls.join(", "));
+            }
+        }
+        None => println!(
+            "  verdict     : no loop in the last {} instructions — forward progress when the budget ran out",
+            pcs.len()
+        ),
+    }
+}
+
+/// Print the synthesised initial stack frame (or say why there is none).
+fn print_init_frame(report: &prime_core::RunReport) {
+    println!("
+=== INITIAL STACK FRAME ==========================================");
+    match &report.init_frame {
+        Some(f) => {
+            println!(
+                "  base      : 0x{:08x}   {} byte(s) reserved above the boot sp",
+                f.base, f.bytes
+            );
+            println!("  veneer    : 0x{:08x}   Thumb 'movs r0,#0 ; bx lr'", f.veneer);
+            for slot in &f.slots {
+                println!(
+                    "  0x{:08x} = 0x{:08x}   {}",
+                    slot.addr, slot.value, slot.role
+                );
+            }
+        }
+        None => println!("  (not installed - --no-init-frame, or no room above the boot sp)"),
+    }
+}
+
+fn print_sp_watch(soc: &Soc, report: &prime_core::RunReport) {
+    println!("\n=== SP WATCH =====================================================");
+    println!("  boot sp    : 0x{:08x}   DRAM 0x{:08x}..0x{:08x}",
+        report.sp_boot,
+        soc.cpu.bus.base,
+        soc.cpu.bus.base.wrapping_add(soc.cpu.bus.ram.len() as u32));
+    let names = ["usr/sys", "fiq", "irq", "svc", "abt", "und"];
+    let stacks: Vec<String> = report
+        .mode_stacks
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("{}={:#010x}", names[i], v))
+        .collect();
+    println!("  per-mode   : {}", stacks.join(" "));
+    println!("  repairs    : {}", report.stack_repairs);
+    if let Some(bad) = report.sp_first_bad {
+        let (hint, wide) = sp_hint(soc, bad);
+        println!(
+            "  first bad  : step {} pc=0x{:08x} {} \"{}\"",
+            bad.steps,
+            bad.pc,
+            if bad.thumb { format!("0x{:04x}", bad.opcode & 0xffff) } else { format!("0x{:08x}", bad.opcode) },
+            hint
+        );
+        println!(
+            "               sp 0x{:08x} -> 0x{:08x} (mode {}){}{}",
+            bad.old,
+            bad.raw,
+            mode_name(bad.mode),
+            if bad.raw == 0 {
+                "   <-- NULL stack".to_string()
+            } else if !soc.in_dram(bad.raw) {
+                "   <-- outside DRAM".to_string()
+            } else {
+                String::new()
+            },
+            if bad.repaired_to != 0 {
+                format!("   [guard installed 0x{:08x}]", bad.repaired_to)
+            } else {
+                String::new()
+            }
+        );
+        let _ = wide;
+        // If the writer was a load into sp, show where the value came from.
+        let d = decode(bad.pc, bad.opcode, !bad.opcode_16, bad.thumb, &soc.cpu.r);
+        let load_from = d.sp_addr.map(|a| (a, 4u8)).or(match d.mem {
+            Some((a, size, true)) => Some((a, size)),
+            _ => None,
+        });
+        if let Some((addr, size)) = load_from {
+            println!(
+                "               that instruction loads r13 from 0x{addr:08x} ({} byte(s))",
+                size
+            );
+            match soc.cpu.bus.last_writer(addr) {
+                Some((v, pc, _)) => println!(
+                    "               last write to 0x{addr:08x}: pc=0x{pc:08x} -> 0x{v:08x}"
+                ),
+                None if addr < prime_core::bus::LOW_WINDOW => println!(
+                    "               last write to 0x{addr:08x}: none — low-register slot still at its reset value 0"
+                ),
+                None => println!("               last write to 0x{addr:08x}: none recorded"),
+            }
+        }
+        // The transition into the bad value is what matters: show the change
+        // immediately before it too.
+        if let Some(pos) = report.sp_watch.iter().position(|e| e.steps == bad.steps) {
+            if pos > 0 {
+                let prev = report.sp_watch[pos - 1];
+                let (ph, _) = sp_hint(soc, prev);
+                println!(
+                    "  before     : step {} pc=0x{:08x} \"{}\"  sp 0x{:08x} -> 0x{:08x}",
+                    prev.steps, prev.pc, ph, prev.old, prev.new
+                );
+            }
+        }
+    } else {
+        println!("  first bad  : none — sp stayed inside DRAM the whole run");
+    }
+    let n = report.sp_watch.len();
+    if n > 0 {
+        println!("  last {n} r13 changes (oldest first):");
+        for e in &report.sp_watch {
+            let (hint, _) = sp_hint(soc, *e);
+            let mark = if e.bad {
+                "!"
+            } else if e.exception {
+                "x"
+            } else {
+                " "
+            };
+            println!(
+                "   {mark} step {:>6} pc=0x{:08x} {:<10} {:<4} \"{}\" 0x{:08x} -> 0x{:08x}{}",
+                e.steps,
+                e.pc,
+                if e.thumb {
+                    format!("0x{:04x}", e.opcode & 0xffff)
+                } else {
+                    format!("0x{:08x}", e.opcode)
+                },
+                mode_name(e.mode),
+                hint,
+                e.old,
+                e.raw,
+                if e.repaired_to != 0 {
+                    format!("  (guard -> 0x{:08x})", e.repaired_to)
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+}
+
+fn mode_name(mode: u32) -> &'static str {
+    match mode {
+        0x10 => "usr",
+        0x11 => "fiq",
+        0x12 => "irq",
+        0x13 => "svc",
+        0x17 => "abt",
+        0x1b => "und",
+        0x1f => "sys",
+        _ => "?",
+    }
+}
+
+fn sp_hint(soc: &Soc, e: prime_core::soc::SpEvent) -> (String, bool) {
+    let d = decode(e.pc, e.opcode, !e.opcode_16, e.thumb, &soc.cpu.r);
+    (d.hint, !e.opcode_16)
+}
+
+fn print_tail(soc: &mut Soc, n: usize) {
+    let tail = soc.cpu.tail.clone();
+    let start = tail.len().saturating_sub(n);
+    println!("\nlast {} instructions (oldest first):", tail.len() - start);
+    for (pc, stored) in &tail[start..] {
+        // `Cpu::tail` stores the *whole* word for ARM and the first halfword for
+        // Thumb; recover the true width by re-reading memory.
+        let w32 = if in_image(soc, *pc) { soc.cpu.bus.read32(*pc) } else { 0 };
+        let thumb = w32 != *stored;
+        let (word, wide) = fetch(soc, *pc, thumb);
+        let word = if word == 0 { *stored } else { word };
+        let d = decode(*pc, word, wide, thumb, &soc.cpu.r);
+        println!(
+            "  pc=0x{pc:08x} {:<10} {}  {}",
+            fmt_word(word, thumb, wide),
+            if thumb { "T" } else { "A" },
+            d.hint
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance pass: where did the pc value come from?
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Def {
+    steps: u64,
+    pc: u32,
+    word: u32,
+    wide: bool,
+    thumb: bool,
+    hint: String,
+    value: u32,
+    mem: Option<(u32, u8, u32)>, // (addr, size, value read)
+}
+
+#[derive(Clone)]
+struct Transfer {
+    steps: u64,
+    pc: u32,
+    word: u32,
+    wide: bool,
+    thumb: bool,
+    to: u32,
+    hint: String,
+    pc_src: Option<usize>,
+    candidates: Vec<usize>,
+    is_branch: bool,
+    /// Memory operand of the transfer (a popped/branched-through pointer).
+    mem: Option<(u32, u8)>,
+}
+
+#[derive(Clone)]
+struct SvcEvent {
+    steps: u64,
+    pc: u32,
+    number: u32,
+    lr: u32,
+    sp: u32,
+    gate: bool,
+    /// True when the call continued at the pushed return address (`pc -> lr`).
+    returned: bool,
+}
+
+/// A branch that changed the instruction set the encoding did not ask for.
+#[derive(Clone)]
+struct ModeEvent {
+    steps: u64,
+    pc: u32,
+    word: u32,
+    wide: bool,
+    thumb: bool,
+    hint: String,
+    expected_thumb: bool,
+    actual_thumb: bool,
+}
+
+struct WhyReport {
+    transfers: Vec<Transfer>,
+    svcs: Vec<SvcEvent>,
+    defs: [Option<Def>; 16],
+    fault: Option<Fault>,
+    steps: u64,
+    gate_returns: u64,
+    /// Last writes to sp, oldest first.
+    sp_chain: Vec<Def>,
+    /// First write that left sp outside the DRAM window.
+    sp_first_bad: Option<Def>,
+    /// Writes to the register named by `--watch`.
+    watch: Vec<Def>,
+    /// Mode transitions that disagree with the encoding.
+    mode_bugs: Vec<ModeEvent>,
+    /// sp at boot and the highest value ever seen.
+    sp_boot: u32,
+    sp_max: Option<Def>,
+}
+
+/// Is `addr` inside the modelled DRAM window?
+fn in_ram(soc: &Soc, addr: u32) -> bool {
+    let delta = addr.wrapping_sub(soc.cpu.bus.base) as usize;
+    delta < soc.cpu.bus.ram.len()
+}
+
+fn is_gate_svc(soc: &mut Soc, pc: u32, thumb: bool) -> bool {
+    if thumb || pc < 8 {
+        return false;
+    }
+    let w = soc.cpu.bus.read32(pc);
+    (w & 0x0f00_0000) == 0x0f00_0000
+        && soc.cpu.bus.read32(pc - 8) == 0xe92d_0001
+        && soc.cpu.bus.read32(pc - 4) == 0xe92d_4000
+}
+
+fn why_analysis(
+    image: &[u8],
+    max_steps: u64,
+    lenient: bool,
+    gates: bool,
+    entry: Option<u32>,
+    force_thumb: bool,
+    watch_reg: Option<usize>,
+    stack_guard: bool,
+    zero_low: bool,
+) -> Option<(Soc, WhyReport)> {
+    let mut soc = Soc::boot(image).ok()?;
+    soc.cpu.lenient = lenient;
+    soc.besta_gates = gates;
+    soc.stack_guard = stack_guard;
+    soc.cpu.bus.low_reads_zero = zero_low;
+    // The service layer may own the gate return; `--no-gates` takes it back so
+    // the old "fall through into the next gate" behaviour can be reproduced.
+    prime_core::svc::set_gate_return(gates);
+    if let Some(e) = entry {
+        soc.cpu.r[15] = e;
+    }
+    if force_thumb {
+        soc.cpu.cpsr |= 1 << 5;
+    }
+    soc.cpu.bus.trace = true;
+    let mut defs: [Option<Def>; 16] = Default::default();
+    let mut transfers: VecDeque<Transfer> = VecDeque::new();
+    let mut svcs: Vec<SvcEvent> = Vec::new();
+    let mut sp_chain: VecDeque<Def> = VecDeque::new();
+    let mut sp_first_bad: Option<Def> = None;
+    let mut watch: VecDeque<Def> = VecDeque::new();
+    let mut mode_bugs: Vec<ModeEvent> = Vec::new();
+    let sp_boot = soc.cpu.r[13];
+    let mut sp_max: Option<Def> = None;
+    let mut fault = None;
+    let mut steps = 0u64;
+    while steps < max_steps {
+        let thumb = soc.cpu.thumb();
+        let pc = soc.cpu.r[15] & if thumb { !1u32 } else { !3u32 };
+        let (word, wide) = fetch(&mut soc, pc, thumb);
+        let d = decode(pc, word, wide, thumb, &soc.cpu.r);
+        let pre = soc.cpu.r;
+        let step_no = soc.cpu.instructions;
+        let gate = d.svc.is_some() && is_gate_svc(&mut soc, pc, thumb);
+        let svc_number = d.svc;
+        match soc.step() {
+            Ok(()) => {}
+            Err(f) => {
+                fault = Some(f);
+                break;
+            }
+        }
+        steps += 1;
+        let post = soc.cpu.r;
+        if let Some(n) = svc_number {
+            if svcs.len() < 8 {
+                // The gate's return address is the word it pushed (lr).
+                let returned = post[15] == soc.cpu.bus.read32(pre[13]);
+                svcs.push(SvcEvent {
+                    steps: step_no,
+                    pc,
+                    number: n,
+                    lr: pre[14],
+                    sp: pre[13],
+                    gate,
+                    returned,
+                });
+            }
+        }
+        for reg in 0..15 {
+            if post[reg] != pre[reg] {
+                let mem = match d.mem {
+                    Some((addr, size, true)) if d.load_rt == Some(reg) => Some((addr, size, post[reg])),
+                    _ => None,
+                };
+                let def = Def {
+                    steps: step_no,
+                    pc,
+                    word,
+                    wide,
+                    thumb,
+                    hint: d.hint.clone(),
+                    value: post[reg],
+                    mem,
+                };
+                if reg == 13 {
+                    if sp_chain.len() >= 8 {
+                        sp_chain.pop_front();
+                    }
+                    sp_chain.push_back(def.clone());
+                    // A stack pointer outside DRAM (or unaligned) is fatal.
+                    if sp_first_bad.is_none()
+                        && (!in_ram(&soc, post[13]) || post[13] & 3 != 0)
+                    {
+                        sp_first_bad = Some(def.clone());
+                    }
+                    let highest = sp_max.as_ref().map(|d| d.value).unwrap_or(sp_boot);
+                    if post[13] > highest {
+                        sp_max = Some(def.clone());
+                    }
+                }
+                if let Some(w) = watch_reg {
+                    if reg == w {
+                        if watch.len() >= 64 {
+                            watch.pop_front();
+                        }
+                        watch.push_back(def.clone());
+                    }
+                }
+                defs[reg] = Some(def);
+            }
+        }
+        if let Some(expected) = d.mode_after {
+            let actual = soc.cpu.thumb();
+            if expected != actual && mode_bugs.len() < 8 {
+                mode_bugs.push(ModeEvent {
+                    steps: step_no,
+                    pc,
+                    word,
+                    wide,
+                    thumb,
+                    hint: d.hint.clone(),
+                    expected_thumb: expected,
+                    actual_thumb: actual,
+                });
+            }
+        }
+        let natural = pc.wrapping_add(if thumb { if wide { 4 } else { 2 } } else { 4 });
+        if post[15] != natural {
+            let target = post[15];
+            let mut candidates = Vec::new();
+            for reg in 0..15 {
+                let v = pre[reg];
+                if v == target || (v & !1) == target || (v & !3) == target {
+                    candidates.push(reg);
+                }
+            }
+            if transfers.len() >= 32 {
+                transfers.pop_front();
+            }
+            transfers.push_back(Transfer {
+                steps: step_no,
+                pc,
+                word,
+                wide,
+                to: target,
+                hint: d.hint.clone(),
+                pc_src: d.pc_src,
+                candidates,
+                is_branch: d.is_branch,
+                thumb,
+                mem: d.mem.map(|(a, sz, _)| (a, sz)).or(d.sp_addr.map(|a| (a, 4))),
+            });
+        }
+    }
+    if transfers.is_empty() && fault.is_none() {
+        return None;
+    }
+    // Describe where a register came from, one hop deep.
+    let mut resolved: [Option<Def>; 16] = Default::default();
+    for r in 0..16 {
+        resolved[r] = defs[r].clone();
+    }
+    let report = WhyReport {
+        transfers: transfers.into_iter().collect(),
+        svcs,
+        defs: resolved,
+        fault,
+        steps,
+        gate_returns: soc.gate_returns,
+        sp_chain: sp_chain.into_iter().collect(),
+        sp_first_bad,
+        watch: watch.into_iter().collect(),
+        mode_bugs,
+        sp_boot,
+        sp_max,
+    };
+    Some((soc, report))
+}
+
+fn describe_def(soc: &Soc, d: &Def) -> String {
+    let mut out = format!(
+        "step {} pc=0x{:08x} {:<10} \"{}\" -> 0x{:08x}",
+        d.steps,
+        d.pc,
+        fmt_word(d.word, d.thumb, d.wide),
+        d.hint,
+        d.value
+    );
+    if let Some((addr, size, value)) = d.mem {
+        out.push_str(&format!(
+            "\n        read {} byte(s) from 0x{addr:08x} -> 0x{value:08x}",
+            size
+        ));
+        match soc.cpu.bus.last_writer(addr) {
+            Some((v, pc, sz)) => out.push_str(&format!(
+                "\n        last writer of 0x{addr:08x}: pc=0x{pc:08x} wrote 0x{v:08x} ({sz} byte(s))"
+            )),
+            None => out.push_str(&format!(
+                "\n        last writer of 0x{addr:08x}: none — address is at its reset value{}",
+                if addr < prime_core::bus::LOW_WINDOW {
+                    " (low-register slot, never written)"
+                } else {
+                    ""
+                }
+            )),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let mut path: Option<String> = None;
+    let mut max_steps: u64 = 2_000_000;
+    let mut trace: u64 = 0;
+    let mut entry_override: Option<u32> = None;
+    let mut force_thumb = false;
+    let mut tail: Option<usize> = None;
+    let mut trace_all = false;
+    let mut lenient = false;
+    let mut regs = false;
+    let mut why = true;
+    let mut gates = true;
+    let mut watch_reg: Option<usize> = None;
+    let mut stack_guard = true;
+    let mut zero_low = false;
+    let mut init_frame = true;
+    let mut audit = true;
+    let mut dump: Option<(u32, u32)> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--steps" => {
+                max_steps = args
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .expect("--steps needs a number");
+            }
+            "--trace" => {
+                trace = args.next().and_then(|v| v.parse::<u64>().ok()).expect("--trace needs a number");
+            }
+            "--entry" => {
+                let v = args.next().expect("--entry needs a hex address");
+                entry_override =
+                    Some(u32::from_str_radix(v.trim_start_matches("0x"), 16).expect("bad hex"));
+            }
+            "--thumb" => force_thumb = true,
+            "--trace-all" => trace_all = true,
+            "--lenient" => lenient = true,
+            "--regs" => regs = true,
+            "--why" => why = true,
+            "--no-why" => why = false,
+            "--no-gates" => gates = false,
+            "--no-stack-guard" => stack_guard = false,
+            "--zero-low" => zero_low = true,
+            "--no-init-frame" => init_frame = false,
+            "--no-audit" => audit = false,
+            "--gates" => gates = true,
+            "--tail" => {
+                tail = Some(args.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32));
+            }
+            "--watch" => {
+                let v = args.next().expect("--watch needs a register (sp, lr, pc or r0-r15)");
+                watch_reg = Some(match v.to_ascii_lowercase().as_str() {
+                    "sp" => 13,
+                    "lr" => 14,
+                    "pc" => 15,
+                    other => {
+                        let digits = other.trim_start_matches('r');
+                        digits.parse::<usize>().expect("--watch expects sp, lr, pc or r0-r15")
+                    }
+                });
+            }
+            "--dump" => {
+                let v = args.next().expect("--dump needs ADDR:LEN in hex");
+                let (a, l) = v.split_once(':').expect("--dump expects ADDR:LEN");
+                dump = Some((
+                    u32::from_str_radix(a.trim_start_matches("0x"), 16).expect("bad hex addr"),
+                    u32::from_str_radix(l.trim_start_matches("0x"), 16).expect("bad hex len"),
+                ));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
+                     \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
+                     \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]"
+                );
+                return;
+            }
+            other => path = Some(other.to_string()),
+        }
+    }
+
+    let path = path.expect("usage: prime-run <image> [--steps N]");
+    let image = fs::read(&path).expect("cannot read image");
+
+    let mut soc = match Soc::boot(&image) {
+        Ok(soc) => soc,
+        Err(err) => {
+            eprintln!("load failed: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    println!("image      : {path}");
+    println!(
+        "header     : total={} code_end=0x{:x} aux=0x{:x} version={}",
+        soc.image.header_total,
+        soc.image.header_code_end,
+        soc.image.header_aux,
+        soc.image.header_version
+    );
+    println!(
+        "payload    : {} bytes at 0x{:08x} (from file offset 0x{:x})",
+        soc.image.payload_len, soc.image.load_base, soc.image.payload_offset
+    );
+    soc.cpu.lenient = lenient;
+    soc.besta_gates = gates;
+    soc.stack_guard = stack_guard;
+    soc.cpu.bus.low_reads_zero = zero_low;
+    // The service layer may own the gate return; `--no-gates` takes it back so
+    // the old "fall through into the next gate" behaviour can be reproduced.
+    prime_core::svc::set_gate_return(gates);
+    // Before the first instruction: synthesise the process frame Linux would
+    // have handed the firmware, so the callback slot is not a bare boot sp.
+    soc.init_frame = init_frame;
+    soc.install_init_frame();
+    if let Some(e) = entry_override {
+        soc.cpu.r[15] = e;
+    }
+    if force_thumb {
+        soc.cpu.cpsr |= 1 << 5;
+    }
+    println!(
+        "entry      : 0x{:08x} ({})   besta-gates={}",
+        soc.cpu.r[15],
+        if soc.cpu.thumb() { "thumb" } else { "arm" },
+        gates
+    );
+    println!();
+
+    if let Some((addr, len)) = dump {
+        dump_memory(&mut soc, addr, len);
+        return;
+    }
+
+    if trace > 0 {
+        println!("trace (first {trace} instructions):");
+        for _ in 0..trace {
+            let pc = soc.cpu.r[15];
+            let thumb = soc.cpu.thumb();
+            let mask = if thumb { !1u32 } else { !3u32 };
+            let (word, wide) = fetch(&mut soc, pc & mask, thumb);
+            let d = decode(pc, word, wide, thumb, &soc.cpu.r);
+            let r = soc.cpu.r;
+            println!(
+                "  {}{} pc=0x{pc:08x} {:>10}  {:<28} r0=0x{:08x} r1=0x{:08x} sp=0x{:08x} lr=0x{:08x}",
+                if thumb { "T" } else { "A" },
+                if wide || !thumb { " " } else { "16" },
+                fmt_word(word, thumb, wide),
+                d.hint,
+                r[0],
+                r[1],
+                r[13],
+                r[14]
+            );
+            if soc.step().is_err() {
+                println!("  stopped");
+                break;
+            }
+        }
+        println!();
+        soc.cpu.instructions = 0;
+    }
+
+    let mut full: Vec<(u32, u32)> = Vec::new();
+    let mut splat_fault: Option<Fault> = None;
+    let report = if trace_all {
+        let mut steps = 0u64;
+        while steps < max_steps {
+            let pc = soc.cpu.r[15];
+            let thumb = soc.cpu.thumb();
+            let mask = if thumb { !1u32 } else { !3u32 };
+            let (word, _wide) = fetch(&mut soc, pc & mask, thumb);
+            full.push((pc, word));
+            match soc.step() {
+                Ok(()) => {}
+                Err(f) => {
+                    splat_fault = Some(f);
+                    break;
+                }
+            }
+            steps += 1;
+        }
+        let mut rep = soc.run(0);
+        if let Some(f) = &splat_fault {
+            rep.snapshot = Some(soc.snapshot_for(f));
+            rep.steps = soc.cpu.instructions;
+            rep.pc = soc.cpu.r[15];
+            rep.stop = StopReason::Fault(f.clone());
+        }
+        rep
+    } else {
+        soc.run(max_steps)
+    };
+
+    if trace_all {
+        if let Ok(mut f) = std::fs::File::create("analysis-trace.txt") {
+            use std::io::Write;
+            for (pc, op) in &full {
+                let _ = writeln!(f, "{pc:08x} {op:08x}");
+            }
+        }
+        println!("trace written: {} instructions -> analysis-trace.txt", full.len());
+    }
+
+    println!("instructions: {}", report.steps);
+    println!(
+        "pc          : 0x{:08x} ({})",
+        report.pc,
+        if report.thumb { "thumb" } else { "arm" }
+    );
+    let hot = match report.svc_by_id.first() {
+        Some((id, n)) => format!(
+            "   busiest svc #0x{id:05x} x{n} ({} of all calls)",
+            if report.svc_total > 0 {
+                format!("{:.0}%", 100.0 * *n as f64 / report.svc_total as f64)
+            } else {
+                "0%".into()
+            }
+        ),
+        None => String::new(),
+    };
+    println!(
+        "svc         : {} retired ({} distinct){}, {} frames torn down by this driver",
+        report.svc_total,
+        report.svc_by_id.len(),
+        hot,
+        report.gate_returns
+    );
+    println!(
+        "mmio        : {} reads, {} writes, {} distinct unmapped addresses",
+        report.mmio_reads,
+        report.mmio_writes,
+        report.unmapped.len()
+    );
+    println!(
+        "low regs    : {} reads, {} writes, {} slots touched{}",
+        soc.cpu.bus.low_reads,
+        soc.cpu.bus.low_writes,
+        report.low_regs.len(),
+        if zero_low { "   [--zero-low: reads forced to 0]" } else { "" }
+    );
+    match &report.stop {
+        StopReason::Budget => println!("stop        : instruction budget reached"),
+        StopReason::Fault(prime_core::Fault::Unimplemented { pc, opcode, thumb, note }) => {
+            println!("stop        : unimplemented {note}");
+            println!(
+                "              pc=0x{pc:08x} opcode=0x{opcode:08x} {}",
+                if *thumb { "thumb" } else { "arm" }
+            );
+        }
+        StopReason::Fault(prime_core::Fault::LeftImage { pc, reason }) => {
+            println!("stop        : left image at 0x{pc:08x} ({reason})");
+        }
+    }
+    if let Some((mode, vector)) = report.last_exception {
+        println!("exception   : mode 0x{mode:02x} -> 0x{vector:08x}");
+    }
+
+    let faulted = matches!(report.stop, StopReason::Fault(_));
+    if (faulted || regs) && report.snapshot.is_some() {
+        let snap = report.snapshot.clone().unwrap();
+        println!();
+        print_snapshot(
+            &soc,
+            &snap,
+            if faulted {
+                "=== FAULT SNAPSHOT ==============================================="
+            } else {
+                "=== REGISTER SNAPSHOT ============================================"
+            },
+            &report.stop,
+        );
+    }
+
+    // Every run says where it ended, fault or not: a budget stop is a wall too.
+    print_wall(&mut soc, &report);
+
+    if faulted || regs {
+        print_init_frame(&report);
+        print_sp_watch(&soc, &report);
+    }
+    // The audit is the decoder's regression signal, so it reports on every run
+    // (one line) and in full when someone is looking at a fault by hand.
+    if audit {
+        if let Some(audit) = audit_pass(
+            &image,
+            max_steps,
+            lenient,
+            gates,
+            stack_guard,
+            zero_low,
+            entry_override,
+            force_thumb,
+        ) {
+            print_audit(&audit);
+        }
+    }
+
+    // ---- why -----------------------------------------------------------------
+    if faulted && why {
+        if let Some((why_soc, w)) =
+            why_analysis(
+                &image,
+                max_steps,
+                lenient,
+                gates,
+                entry_override,
+                force_thumb,
+                watch_reg,
+                stack_guard,
+                zero_low,
+            )
+        {
+            println!("\n=== WHY ==========================================================");
+            println!(
+                "re-ran {} instructions deterministically; {} control transfers, {} BESTA gate returns",
+                w.steps,
+                w.transfers.len(),
+                w.gate_returns
+            );
+            if w.fault.is_none() {
+                println!("(no fault reproduced on the reasoning pass — budget ended first)");
+            }
+            for t in w.transfers.iter().rev().take(6).rev() {
+                println!(
+                    "  step {:>6} pc=0x{:08x} {:<10} {} {:<32} -> 0x{:08x}{}",
+                    t.steps,
+                    t.pc,
+                    fmt_word(t.word, t.thumb, t.wide),
+                    if t.thumb { "T" } else { "A" },
+                    t.hint,
+                    t.to,
+                    if t.is_branch { "" } else { "   <-- NOT a branch encoding" }
+                );
+                // A transfer taken through memory came from a pointer slot:
+                // name the slot and who filled it.
+                if let Some((addr, size)) = t.mem {
+                    let who = match why_soc.cpu.bus.last_writer(addr) {
+                        Some((v, wpc, _)) => format!("written by pc=0x{wpc:08x} -> 0x{v:08x}"),
+                        None => "never written (reset value)".to_string(),
+                    };
+                    println!("           ^ read {size} byte(s) from [0x{addr:08x}]: {who}");
+                }
+            }
+            if let Some(last) = w.transfers.last() {
+                if last.to == report.pc || report.pc == 0 {
+                    println!("\n  the last transfer is the one that set pc=0x{:08x}:", last.to);
+                    println!("    instruction : {}", last.hint);
+                    if !last.is_branch {
+                        println!("    ! the encoder above is a data/load instruction, so the core");
+                        println!("      mis-decoded it as a control transfer.");
+                    }
+                    if let Some((addr, size)) = last.mem {
+                        println!("    pointer read: [0x{addr:08x}] ({size} byte(s))");
+                        match why_soc.cpu.bus.last_writer(addr) {
+                            Some((v, pc, _)) => println!(
+                                "    written by  : pc=0x{pc:08x} -> 0x{v:08x}   (that is the value the branch used)"
+                            ),
+                            None => println!(
+                                "    written by  : nobody — the slot still holds its reset value 0"
+                            ),
+                        }
+                    }
+                    if let Some(src) = last.pc_src {
+                        println!("    source      : r{src}");
+                        match &w.defs[src] {
+                            Some(d) => println!("    defined at  : {}", describe_def(&why_soc, d)),
+                            None => println!(
+                                "    defined at  : never written — r{src} is still the power-on value 0"
+                            ),
+                        }
+                    }
+                    if !last.candidates.is_empty() {
+                        let names: Vec<String> = last
+                            .candidates
+                            .iter()
+                            .map(|r| format!("r{r}=0x{:08x}", if let Some(d) = &w.defs[*r] { d.value } else { 0 }))
+                            .collect();
+                        println!("    candidates  : {}", names.join(" "));
+                        for r in &last.candidates {
+                            match &w.defs[*r] {
+                                Some(d) => println!("      r{r} <- {}", describe_def(&why_soc, d)),
+                                None => println!(
+                                    "      r{r} <- never written (power-on 0)"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+            if !w.mode_bugs.is_empty() {
+                println!("\n  instruction-set audit: branches that entered the wrong state");
+                for m in &w.mode_bugs {
+                    println!(
+                        "    step {:>6} pc=0x{:08x} {:<10} {} {}",
+                        m.steps,
+                        m.pc,
+                        fmt_word(m.word, m.thumb, m.wide),
+                        if m.thumb { "T" } else { "A" },
+                        m.hint
+                    );
+                    println!(
+                        "      encoding requires {} state, the core stayed in {} state",
+                        if m.expected_thumb { "thumb" } else { "arm" },
+                        if m.actual_thumb { "thumb" } else { "arm" }
+                    );
+                }
+            }
+            if let Some(top) = &w.sp_max {
+                println!(
+                    "
+  stack depth: boot sp=0x{:08x}, highest sp=0x{:08x}{}",
+                    w.sp_boot,
+                    top.value,
+                    if top.value > w.sp_boot && in_ram(&why_soc, top.value) {
+                        "  <-- above the boot stack top: the frame accounting is unbalanced"
+                    } else if !in_ram(&why_soc, top.value) {
+                        "  <-- outside DRAM: a pop/frame ran off the stack"
+                    } else {
+                        ""
+                    }
+                );
+                println!("    {}", describe_def(&why_soc, top));
+            }
+            if let Some(bad) = &w.sp_first_bad {
+                println!("\n  stack: sp first left the DRAM window here:");
+                println!("    {}", describe_def(&why_soc, bad));
+                println!("  writes to sp up to that point (oldest first):");
+                for d in &w.sp_chain {
+                    println!("    {}", describe_def(&why_soc, d));
+                }
+            }
+            if !w.watch.is_empty() {
+                println!("\n  watched register writes (last {}):", w.watch.len());
+                for d in &w.watch {
+                    println!("    {}", describe_def(&why_soc, d));
+                }
+            }
+            if !w.svcs.is_empty() {
+                println!("\n  service calls before the fault (first {}):", w.svcs.len());
+                for s in &w.svcs {
+                    println!(
+                        "    step {:>6} svc #0x{:06x} at pc=0x{:08x} lr=0x{:08x} sp=0x{:08x}{}",
+                        s.steps,
+                        s.number,
+                        s.pc,
+                        s.lr,
+                        s.sp,
+                        match (s.gate, s.returned) {
+                            (true, true) => "   [BESTA gate, returned to lr]",
+                            (true, false) => "   [BESTA gate, DID NOT return to lr]",
+                            _ => "",
+                        }
+                    );
+                }
+                let returned = w.svcs.iter().filter(|s| s.returned).count();
+                if returned == w.svcs.len() {
+                    println!(
+                        "    {returned} of {} returned to the caller (pc <- the pushed lr): the BESTA gate ABI is modelled",
+                        w.svcs.len()
+                    );
+                } else {
+                    println!(
+                        "    NOTE: only {returned} of {} returned to the caller — the rest fell through to pc+4,\n\
+                         \x20         i.e. straight into the next gate (pre-fix behaviour).",
+                        w.svcs.len()
+                    );
+                }
+            }
+        }
+    }
+
+    if lenient && !soc.cpu.skipped.is_empty() {
+        println!("\nskipped {} undecoded Thumb-2 words (first 10):", soc.cpu.skipped.len());
+        for (pc, op) in soc.cpu.skipped.iter().take(10) {
+            let d = decode(*pc, *op, true, true, &soc.cpu.r);
+            println!("  pc=0x{pc:08x} op=0x{op:08x}  {}", d.hint);
+        }
+    }
+
+    if !report.gate_log.is_empty() {
+        println!("\nBESTA gate returns (first {}):", report.gate_log.len().min(8));
+        for (svc, ret, sp) in report.gate_log.iter().take(8) {
+            println!("  svc at 0x{svc:08x}  returned to 0x{ret:08x}  (sp was 0x{sp:08x})");
+        }
+    }
+
+    if !soc.cpu.svc_calls.is_empty() && report.gate_returns == 0 {
+        println!("\nBESTA service calls ({}):", soc.cpu.svc_calls.len());
+        for (pc, n) in soc.cpu.svc_calls.iter().take(12) {
+            println!("  svc 0x{n:06x} from pc=0x{pc:08x}");
+        }
+    }
+
+    let tail_n = tail.unwrap_or(if faulted { 16 } else { 0 });
+    if tail_n > 0 {
+        print_tail(&mut soc, tail_n);
+    }
+
+    if !report.low_regs.is_empty() {
+        println!("\nlow-address register file ({} slots touched):", report.low_regs.len());
+        for (addr, slot) in report.low_regs.iter().take(24) {
+            println!(
+                "  0x{addr:04x} = 0x{:08x}  reads={} writes={} last_writer_pc=0x{:08x} last_reader_pc=0x{:08x}{}",
+                slot.value,
+                slot.reads,
+                slot.writes,
+                slot.last_writer_pc,
+                slot.last_reader_pc,
+                if slot.written { "" } else { "  [never written]" }
+            );
+        }
+        if !report.low_orphan_reads.is_empty() {
+            let list: Vec<String> =
+                report.low_orphan_reads.iter().map(|a| format!("0x{a:04x}")).collect();
+            println!("  read before ever written (returned 0): {}", list.join(", "));
+        }
+    }
+
+    if !report.device_writes.is_empty() {
+        println!(
+            "\ndevice writes ({} kept):",
+            report.device_writes.len()
+        );
+        for (addr, size, pc, value) in report.device_writes.iter().take(16) {
+            println!(
+                "  0x{addr:08x}  {} = 0x{value:08x}  from pc 0x{pc:08x}",
+                match size {
+                    1 => "u8 ",
+                    2 => "u16",
+                    _ => "u32",
+                }
+            );
+        }
+    }
+    if report.device_writes.is_empty() && report.mmio_writes > 0 {
+        println!("\ndevice writes: none kept (all writes hit addresses already read)");
+    }
+
+    if !report.unmapped.is_empty() {        // Hundreds of consecutive words are the normal shape (register blocks,
+        // framebuffer windows), so collapse to runs: an unmapped list you cannot
+        // read is not instrumentation.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &a in &report.unmapped {
+            match runs.last_mut() {
+                Some(last) if a == last.1.wrapping_add(4) => last.1 = a,
+                _ => runs.push((a, a)),
+            }
+        }
+        println!(
+            "\nunmapped (MMIO, reads return 0): {} address(es) in {} run(s)",
+            report.unmapped.len(),
+            runs.len()
+        );
+        for (lo, hi) in runs.iter().take(40) {
+            if lo == hi {
+                println!("  0x{lo:08x}                (1 word)");
+            } else {
+                println!("  0x{lo:08x}..0x{hi:08x}  ({} words)", (hi - lo) / 4 + 1);
+            }
+        }
+        if runs.len() > 40 {
+            println!("  ... {} more run(s)", runs.len() - 40);
+        }
+    }
+
+    if !report.first_mmio.is_empty() {
+        // Writes first: "does the firmware touch the LCD yet?" is the question
+        // the renderer asks, and a read-dominated list hides the answer.
+        println!("\nfirst MMIO touches (writes first):");
+        let writes = report.first_mmio.iter().filter(|t| t.write);
+        let reads = report.first_mmio.iter().filter(|t| !t.write);
+        for t in writes.take(16).chain(reads.take(16)) {
+            println!(
+                "  0x{:08x}  {} {}  from pc 0x{:08x}",
+                t.addr,
+                if t.write { "write" } else { "read " },
+                match t.size {
+                    1 => "u8 ",
+                    2 => "u16",
+                    _ => "u32",
+                },
+                t.pc
+            );
+        }
+    }
+
+    if !report.cp15.is_empty() {
+        println!("\nCP15 writes (first {}):", report.cp15.len().min(16));
+        for (op1, crn, crm, op2, value, pc) in report.cp15.iter().take(16) {
+            println!("  p15,{op1},r*,c{crn},c{crm},{op2} <- 0x{value:08x}   pc 0x{pc:08x}");
+        }
+    }
+}
+
+fn dump_memory(soc: &mut Soc, addr: u32, len: u32) {
+    let mut a = addr;
+    let end = addr.wrapping_add(len);
+    println!("memory dump 0x{addr:08x}..0x{end:08x} (region per line):");
+    while a < end {
+        let mut bytes = Vec::new();
+        let n = 16.min((end - a) as usize);
+        for k in 0..n as u32 {
+            let v = soc.cpu.bus.read8(a.wrapping_add(k));
+            bytes.push(v as u8);
+        }
+        let region = if a < prime_core::bus::LOW_WINDOW {
+            "low"
+        } else if in_image(soc, a) {
+            "image"
+        } else if (a.wrapping_sub(soc.cpu.bus.base) as usize) < soc.cpu.bus.ram.len() {
+            "ram"
+        } else {
+            "mmio"
+        };
+        let ascii: String = bytes
+            .iter()
+            .map(|b| if b.is_ascii_graphic() { *b as char } else { '.' })
+            .collect();
+        let hexs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        println!("  0x{a:08x}  {:<48} |{ascii}|  [{region}]", hexs.join(" "));
+        a = a.wrapping_add(n as u32);
+    }
+}

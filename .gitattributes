@@ -1,0 +1,21 @@
+# text is normalised to LF in the repository; checkouts may use CRLF
+* text=auto eol=lf
+
+*.rs    text diff=rust
+*.toml  text
+*.md    text
+*.js    text
+*.mjs   text
+*.html  text
+*.json  text
+*.sh    text eol=lf
+*.primeskin text
+
+*.elf   binary
+*.img   binary
+*.wasm  binary
+*.png   binary
+*.apk   binary
+*.exe   binary
+*.so    binary
+*.dex   binary

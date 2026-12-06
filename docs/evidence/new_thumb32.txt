@@ -1,0 +1,319 @@
+    fn thumb32_execute(&mut self, hw1: u32, hw2: u32, pc: u32) -> Result<(), Fault> {
+        let full = (hw1 << 16) | hw2;
+        let (rn, rd) = (((hw1 & 0xf) as usize), (((hw2 >> 8) & 0xf) as usize));
+
+        // ---- branch with link (T1 BL) and BLX -------------------------------------
+        if (hw1 >> 11) == 0b11110 && (hw2 & 0xd000) == 0xd000 {
+            let s = (hw1 >> 10) & 1;
+            let j1 = (hw2 >> 13) & 1;
+            let j2 = (hw2 >> 11) & 1;
+            let i1 = !(j1 ^ s) & 1;
+            let i2 = !(j2 ^ s) & 1;
+            let imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3ff) << 12) | ((hw2 & 0x7ff) << 1);
+            let off = ((imm << 7) as i32) >> 7;
+            let target = pc.wrapping_add(4).wrapping_add(off as u32);
+            self.r[14] = pc.wrapping_add(4) | 1;
+            if (hw2 & 0x1000) == 0 {
+                // BLX immediate: switch to ARM
+                self.cpsr &= !crate::cpu::FLAG_T_MASK;
+                self.r[15] = target & !3;
+            } else {
+                self.r[15] = target & !1;
+                self.cpsr |= crate::cpu::FLAG_T_MASK;
+            }
+            return Ok(());
+        }
+
+        // ---- B.W (T4 conditional / T3) -------------------------------------------
+        if (hw1 & 0xf800) == 0xf000 && (hw2 & 0x8000) != 0 && (hw2 & 0xd000) == 0x8000 {
+            let cond = ((hw1 >> 6) & 0xf) as u32;
+            let s = (hw1 >> 10) & 1;
+            let j1 = (hw2 >> 13) & 1;
+            let j2 = (hw2 >> 11) & 1;
+            let i1 = !(j1 ^ s) & 1;
+            let i2 = !(j2 ^ s) & 1;
+            let imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1);
+            let off = ((imm << 7) as i32) >> 7;
+            if self.cond_passed(cond) {
+                self.r[15] = pc.wrapping_add(4).wrapping_add(off as u32);
+            }
+            return Ok(());
+        }
+
+        // ---- load/store single (T3 imm12 / T4 imm8 / literal) --------------------
+        if (full & 0xfe00_0000) == 0xf800_0000 {
+            return self.thumb32_load_store(full, pc);
+        }
+
+        // ---- load/store multiple, dual, exclusive --------------------------------
+        if (full & 0xfe00_0000) == 0xe800_0000 {
+            return self.thumb32_multiple(full, pc);
+        }
+
+        // ---- data processing, shifted register (T2) ------------------------------
+        if (full & 0xfe00_0000) == 0xea00_0000 {
+            return self.thumb32_shifted_reg(full, pc);
+        }
+
+        // ---- data processing, modified immediate (T3) + MOVW/MOVT ----------------
+        if (full & 0xfa00_0000) == 0xf000_0000 {
+            // MOVW / MOVT use a different layout
+            if (full & 0xfb70_f000) == 0xf240_0000 || (full & 0xfb70_f000) == 0xf2c0_0000 {
+                let i = (hw1 >> 10) & 1;
+                let imm4 = hw1 & 0xf;
+                let imm3 = (hw2 >> 12) & 0x7;
+                let imm8 = hw2 & 0xff;
+                let value = (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+                if (hw1 & 0x0080) != 0 {
+                    self.r[rd] = (self.r[rd] & 0x0000_ffff) | (value << 16);
+                } else {
+                    self.r[rd] = value;
+                }
+                return Ok(());
+            }
+            return self.thumb32_mod_imm(hw1, hw2, pc);
+        }
+
+        // ---- coprocessor / VFP / MRS / MSR / hints / barriers --------------------
+        if (full & 0xff00_0000) == 0xf300_0000 {
+            // MRS (T1): 1111 0011 1110 1111 10(0)0 Rd 10(0)0 0000 0000
+            if (full & 0xfff0_f000) == 0xf3e0_f000 || (full & 0xfff0_f000) == 0xf3ef_f000 {
+                let use_spsr = (hw2 >> 8) & 1 == 1;
+                let v = if use_spsr {
+                    self.banks[bank_index(self.mode())].spsr
+                } else {
+                    self.cpsr
+                };
+                self.r[rd] = v;
+                return Ok(());
+            }
+            // MSR (T1 register form)
+            if (full & 0xfff0_f000) == 0xf380_f000 || (full & 0xfff0_f000) == 0xf390_f000 {
+                let value = self.r[rn];
+                let mask = ((hw2 >> 8) & 0xf) as u32;
+                let mut cpsr = self.cpsr;
+                if mask & 8 != 0 {
+                    cpsr = (cpsr & 0x00ff_ffff) | (value & 0xff00_0000);
+                }
+                if mask & 4 != 0 {
+                    cpsr = (cpsr & 0xff00_ffff) | (value & 0x00ff_0000);
+                }
+                if mask & 2 != 0 {
+                    cpsr = (cpsr & 0xffff_00ff) | (value & 0x0000_ff00);
+                }
+                if (hw2 & 0x0100) == 0 && mask & 1 != 0 {
+                    cpsr = (cpsr & 0xffff_ff00) | (value & 0xff);
+                }
+                self.cpsr = cpsr;
+                return Ok(());
+            }
+            // hints, barriers, CPS: architectural no-ops for this milestone
+            return Ok(());
+        }
+
+        Err(Fault::Unimplemented { pc, opcode: full, thumb: true, note: "thumb-2 32-bit encoding" })
+    }
+
+    fn thumb32_load_store(&mut self, full: u32, pc: u32) -> Result<(), Fault> {
+        let load = (full >> 20) & 1 == 1;
+        let rn = ((full >> 16) & 0xf) as usize;
+        let rt = ((full >> 12) & 0xf) as usize;
+        let kind = (full >> 21) & 0x7;
+        let imm12 = full & 0xfff;
+        let size: u8 = match kind {
+            0b101 | 0b001 => 4,
+            0b100 | 0b000 => 1,
+            0b011 | 0b010 => 2,
+            0b110 => 2, // signed byte/halfword loads (LDRSB/LDRSH)
+            0b111 => 2,
+            _ => 4,
+        };
+        let signed = (full & 0xfe00_0000) == 0xf800_0000 && kind >= 0b110;
+        let base = if rn == 15 { (self.r[15].wrapping_add(2)) & !3 } else { self.r[rn] };
+        let address = base.wrapping_add(imm12);
+        if load {
+            let value = match (size, signed) {
+                (4, _) => self.read32(address & !3),
+                (2, false) => self.read16(address & !1),
+                (2, true) => (self.read16(address & !1) as u16 as i16 as i32) as u32,
+                (1, false) => self.read8(address),
+                (1, true) => (self.read8(address) as u8 as i8 as i32) as u32,
+                _ => 0,
+            };
+            if rt == 15 {
+                self.branch_to(value);
+            } else {
+                self.r[rt] = value;
+            }
+        } else if rt == 15 {
+            self.write32(address & !3, pc.wrapping_add(4));
+        } else {
+            match size {
+                4 => self.write32(address & !3, self.r[rt]),
+                2 => self.write16(address & !1, self.r[rt]),
+                _ => self.write8(address, self.r[rt]),
+            }
+        }
+        Ok(())
+    }
+
+    fn thumb32_multiple(&mut self, full: u32, _pc: u32) -> Result<(), Fault> {
+        let load = (full >> 20) & 1 == 1;
+        let rn = ((full >> 16) & 0xf) as usize;
+        // LDM/STM (T2): 1110 1000 1(1/0)0 Rn (list)
+        if (full & 0xffd0_0000) == 0xe890_0000 || (full & 0xffd0_0000) == 0xe880_0000 {
+            let list = full & 0xffff;
+            if list == 0 {
+                return Ok(());
+            }
+            let count = list.count_ones();
+            let base = self.r[rn];
+            let mut addr = base;
+            for i in 0..16 {
+                if list & (1 << i) == 0 {
+                    continue;
+                }
+                if load {
+                    let value = self.read32(addr);
+                    if i == 15 {
+                        self.branch_to(value);
+                    } else {
+                        self.r[i] = value;
+                    }
+                } else {
+                    self.write32(addr, self.r[i]);
+                }
+                addr = addr.wrapping_add(4);
+            }
+            if (full & 0x0020_0000) != 0 && !(load && (list & (1 << rn)) != 0) {
+                self.r[rn] = base.wrapping_add(4 * count);
+            }
+            return Ok(());
+        }
+        // LDRD/STRD (imm8, pre-indexed with writeback)
+        if (full & 0xfe40_0000) == 0xe840_0000 {
+            let offset = ((full >> 4) & 0xf0) | (full & 0xf);
+            let base = self.r[rn];
+            let address = base.wrapping_add(offset);
+            if load {
+                self.r[((full >> 12) & 0xf) as usize] = self.read32(address & !3);
+                self.r[((full >> 8) & 0xf) as usize] = self.read32(address.wrapping_add(4) & !3);
+            } else {
+                self.write32(address & !3, self.r[((full >> 12) & 0xf) as usize]);
+                self.write32(address.wrapping_add(4) & !3, self.r[((full >> 8) & 0xf) as usize]);
+            }
+            self.r[rn] = base.wrapping_add(offset);
+            return Ok(());
+        }
+        Err(Fault::Unimplemented { pc: self.r[15], opcode: full, thumb: true, note: "thumb-2 multiple/dual" })
+    }
+
+    fn thumb32_shifted_reg(&mut self, full: u32, _pc: u32) -> Result<(), Fault> {
+        let op = (full >> 21) & 0xf;
+        let set_flags = (full >> 20) & 1 == 1;
+        let rn = ((full >> 16) & 0xf) as usize;
+        let rd = ((full >> 8) & 0xf) as usize;
+        let rm = (full & 0xf) as usize;
+        let shift_type = (full >> 4) & 3;
+        let amount = ((full >> 12) & 0x7) << 2 | ((full >> 6) & 3);
+        let (op2, shifter_carry) = self.shift_imm(self.r[rm], shift_type, amount);
+        let a = if rn == 15 { self.r[15].wrapping_add(2) } else { self.r[rn] };
+        let carry_in = self.flag(crate::cpu::FLAG_C_MASK);
+        let logical = matches!(op, 0x0 | 0x1 | 0xc | 0xe | 0x2 | 0x3);
+        let result = match op {
+            0x0 => a & op2,
+            0x1 => a & !op2,
+            0x2 => a | op2,
+            0x3 => a | !op2,
+            0x4 => a ^ op2,
+            0x8 if rn == 15 => op2, // MOV
+            0x8 => a.wrapping_add(op2),
+            0xa => a.wrapping_add(op2).wrapping_add(carry_in as u32),
+            0xb => a.wrapping_sub(op2).wrapping_sub(!carry_in as u32),
+            0xd => a.wrapping_sub(op2),
+            0xe => op2.wrapping_sub(a),
+            _ => {
+                return Err(Fault::Unimplemented {
+                    pc: self.r[15],
+                    opcode: full,
+                    thumb: true,
+                    note: "thumb-2 shifted-reg op",
+                })
+            }
+        };
+        if set_flags {
+            if logical {
+                self.set_nz(result);
+                self.set_flag(crate::cpu::FLAG_C_MASK, shifter_carry);
+            } else {
+                let (_, c, v) = add_with_carry(a, if matches!(op, 0xb | 0xd | 0xe) { !op2 } else { op2 }, true);
+                self.set_nz(result);
+                self.set_flag(crate::cpu::FLAG_C_MASK, c);
+                self.set_flag(crate::cpu::FLAG_V_MASK, v);
+            }
+        }
+        if rd != 15 {
+            self.r[rd] = result;
+        } else {
+            self.branch_to(result);
+        }
+        Ok(())
+    }
+
+    fn thumb32_mod_imm(&mut self, hw1: u32, hw2: u32, pc: u32) -> Result<(), Fault> {
+        let op = (hw1 >> 5) & 0xf;
+        let set_flags = (hw1 >> 4) & 1 == 1;
+        let rn = ((hw1) & 0xf) as usize;
+        let rd = ((hw2 >> 8) & 0xf) as usize;
+        let imm = ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 0x7) << 8 | (hw2 & 0xff);
+        let op2 = thumb_expand_imm(imm);
+        let a = if rn == 15 { self.r[15].wrapping_add(2) } else { self.r[rn] };
+        let carry_in = self.flag(crate::cpu::FLAG_C_MASK);
+        let logical = matches!(op, 0x0 | 0x1 | 0x2 | 0x3 | 0x4);
+        let result = match op {
+            0x0 if rn == 15 => op2,          // MOV.W
+            0x0 => a & op2,                  // AND
+            0x1 => a & !op2,                 // BIC
+            0x2 if rn == 15 => !op2,         // MVN
+            0x2 => a | op2,                  // ORR
+            0x3 if rn == 15 => !op2,         // MVN
+            0x3 => a | !op2,                 // ORN
+            0x4 => a ^ op2,                  // EOR
+            0x8 => a.wrapping_add(op2),      // ADD
+            0xa => a.wrapping_add(op2).wrapping_add(carry_in as u32), // ADC
+            0xb => a.wrapping_sub(op2).wrapping_sub(!carry_in as u32), // SBC
+            0xd if rn == 15 => op2.wrapping_sub(a), // RSB
+            0xd => a.wrapping_sub(op2),      // SUB
+            0xe if rn == 15 => op2.wrapping_sub(a),
+            0xe => op2.wrapping_sub(a),      // RSB
+            _ => {
+                return Err(Fault::Unimplemented {
+                    pc,
+                    opcode: (hw1 << 16) | hw2,
+                    thumb: true,
+                    note: "thumb-2 modified-immediate op",
+                })
+            }
+        };
+        if set_flags {
+            if logical {
+                self.set_nz(result);
+            } else {
+                let (_, c, v) = add_with_carry(
+                    a,
+                    if matches!(op, 0xb | 0xd | 0xe) { !op2 } else { op2 },
+                    true,
+                );
+                self.set_nz(result);
+                self.set_flag(crate::cpu::FLAG_C_MASK, c);
+                self.set_flag(crate::cpu::FLAG_V_MASK, v);
+            }
+        }
+        if rd != 15 {
+            self.r[rd] = result;
+        } else {
+            self.branch_to(result);
+        }
+        Ok(())
+    }
+

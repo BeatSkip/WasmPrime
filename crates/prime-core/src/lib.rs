@@ -1,0 +1,22 @@
+//! HP Prime G2 SoC emulation core.
+//!
+//! Milestone 0: ARMv7-A/Thumb-2 interpreter, DDR model at `0x8000_0000`, HLE
+//! boot of an OS update image, and evidence collection for the peripherals the
+//! firmware touches next.
+
+pub mod bus;
+pub mod cpu;
+pub mod loader;
+pub mod soc;
+pub mod svc;
+
+pub use bus::{Bus, FirstTouch};
+pub use cpu::{Cpu, Fault};
+pub use loader::{ImageInfo, LoadError, DEFAULT_BASE};
+pub use soc::{RunReport, Soc, StopReason};
+
+/// One-shot helper: boot `image` and run up to `max_steps` instructions.
+pub fn boot_and_run(image: &[u8], max_steps: u64) -> Result<RunReport, LoadError> {
+    let mut soc = Soc::boot(image)?;
+    Ok(soc.run(max_steps))
+}

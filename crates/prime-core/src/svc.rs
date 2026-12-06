@@ -1,0 +1,2262 @@
+//! BESTA service layer — high-level emulation of the firmware's SVC boundary.
+//!
+//! `Cpu::svc` delegates here and stores our return value in `r0`. Ownership:
+//! this file belongs to the services workstream; the CPU decoder workstream
+//! must not edit it.
+//!
+//! # The call ABI (evidence: `refs/primeshim/src/runtime_patcher.c`,
+//! `refs/primeu2/PrimU/SvcDispatcher.cpp`, and the veneer table itself)
+//!
+//! The firmware never issues a bare `svc` at a call site. Every SDKLIB entry
+//! point is a 12-byte veneer in one contiguous table. For
+//! `armfir.elf` (2025-15270) that table starts at `0x307fbcb4` and holds 742
+//! entries, one per service `0x10000 ..= 0x102e5`, stride 12:
+//!
+//! ```text
+//!   +0  e92d0001   push {r0}      ; spare word (arg-marshalling slot)
+//!   +4  e92d4000   push {lr}      ; [sp] = return address
+//!   +8  ef0100f8   svc  #0x100f8  ; the service number, ARM encoding
+//! ```
+//!
+//! So at `svc` time `sp` is `caller_sp - 8`, `[sp]` is the return address,
+//! `[sp+4]` is the saved `r0`, and stack arguments of the service live at
+//! `[sp+8]`, `[sp+12]`, … — exactly what PrimeShim's trampoline models when it
+//! executes `add sp, sp, #8` before tail-dispatching to the C handler
+//! (`RUNTIME_SYSCALL_BESTA_FRAME`), and what PrimU does when it pops 8 bytes
+//! and sets `PC = [sp]`.
+//!
+//! Therefore a service does **not** return to `svc+4`: it returns straight to
+//! the caller ("exception return"). We detect the veneer by its two prologue
+//! words so that a hypothetical inline `svc` still falls through to `svc+4`.
+//! This is the only CPU state we touch, and we touch it through the public
+//! `Cpu` fields the seam already hands us (no changes to `cpu.rs`). `Soc` models
+//! the same convention behind its own `besta_gates` switch and explicitly gives
+//! way when the dispatcher has already redirected `pc`, so the frame is popped
+//! exactly once. Ownership can be handed back with [`set_gate_return`]; the
+//! service layer keeps it because only a service knows whether it returns at
+//! all.
+//!
+//! # Object model
+//!
+//! Descriptors are allocated from a bump arena carved out of DRAM below the
+//! firmware stack, and handed to the guest as plain pointers (the handle *is*
+//! the address, so repeat calls with the same handle always find the same
+//! object). Kinds and magics follow the reversed structures in
+//! `refs/primeu2/PrimU/svc_thread.cpp`:
+//!
+//! | object           | size | +0  dispatch | magic       | other fields                    |
+//! |------------------|------|--------------|-------------|---------------------------------|
+//! | `thread_t`       | 0x54 | stub\|1      | +0x04 0x100 | +0x0c exit, +0x10 last error, +0x18 start fn, +0x24 stack, +0x20 flags, +0x22 priority |
+//! | `semaphore_t`    | 0x14 | stub\|1      | +0x04 0x200 | +0x08 count (u16)               |
+//! | `event_t`        | 0x10 | stub\|1      | +0x0c 0x201 | +0x04 flag, +0x08 latch_on (u16) |
+//! | `critical_section_t` | 0x14 | stub\|1  | +0x04 0x202 | +0x08 entered count, +0x0c owner |
+//! | `msgque_t`       | 0x20 | stub\|1      | +0x0c 0x202 | +0x04 depth, +0x08 capacity      |
+//!
+//! **The first word is a real, executable address**, not a magic constant: it
+//! points at a 16-byte cell of the stub page (see `State::stub`) holding
+//! `movs r0,#0 ; bx lr`, so `blx [object]` returns 0 instead of jumping to
+//! `0x201` and faulting. Each kind gets its own cell so a debugger can tell
+//! them apart, and every slot the layer fills is journalled ([`slots`]) so
+//! "who left this pointer zero?" is answerable. The reversed magic is preserved
+//! in its own field because the firmware compares against it.
+
+//! ## What the measurements said about zero callback slots
+//!
+//! The wall at 35,654 instructions is `blx r2` with `r2 = 0` inside the
+//! dispatcher at 0x30601954. Two facts pin it down, both reproducible from
+//! `crates/prime-core/tests/svc_blx_probe.rs`:
+//!
+//! * the `blx` that reaches that dispatcher (`0x30bc0e28`, `fbe902dc`) has
+//!   `H = 1`, so its Thumb target is `0x306019a2` — the dispatcher's prologue —
+//!   but the interpreter lands on `0x306019a0`, the previous function's loop
+//!   back edge, so the prologue never runs and `[sp,#40]` is not the argument
+//!   slot the body thinks it is;
+//! * entering correctly (the "shadow run") moves the wall to 40,272
+//!   instructions and the `[sp,#40]` slot then reads `0x345ff000` — the initial
+//!   top of DRAM, i.e. the word *above* the outermost frame, which nothing has
+//!   ever written: the firmware's `_start` expects an OS-provided initial stack
+//!   frame that the HLE boot does not build.
+//!
+//! Both are outside this file (decoder and SoC boot respectively); the service
+//! layer's part is to make every pointer it hands out real, which it now does.
+//!
+//! # Service table implemented here (number → name → behaviour)
+//!
+//! Everything below is real; anything else returns 0, is counted, and is
+//! reported through [`unimplemented`] so the next gap is always named.
+//!
+//! ```text
+//! 0x10000 OSCreateThread      (fn,arg,stack,defer) → thread_t* (magic 0x100, flags/prio filled)
+//! 0x10001 OSTerminateThread   (thr,code) → 0, records exit code at +0x0c
+//! 0x10002 OSSetThreadPriority (thr,prio) → 1, stores prio at +0x22
+//! 0x10003 OSGetThreadPriority (thr) → prio (+0x22), 0 if handle invalid
+//! 0x10004 OSSuspendThread     (thr) → 1, sets suspended flag
+//! 0x10005 OSResumeThread      (thr) → 1, clears suspended flag
+//! 0x10006 OSWakeUpThread      (thr) → 1, no-op (nothing is ever blocked)
+//! 0x10007 OSExitThread        () → 0; the calling thread cannot be unwound here
+//! 0x10008 OSSleep             (ms) → ms, advances the virtual clock
+//! 0x10009 OSCreateSemaphore   (init) → semaphore_t* (magic 0x200, count at +8)
+//! 0x1000a OSWaitForSemaphore  (sem,timeout) → 0x83 resolved (count--), 0x82 if
+//!                              the count is 0 (cannot block in a serial core)
+//! 0x1000b OSReleaseSemaphore  (sem) → 1, count++ (saturating at 0x7fff)
+//! 0x1000c OSCloseSemaphore    (sem) → 1, release slot
+//! 0x1000d OSCreateEvent       (latch_on,flag) → event_t* (magic 0x201)
+//! 0x1000e OSWaitForEvent      (ev,timeout) → 0x83 resolved + auto-reset unless
+//!                              latch_on; 0x82 when clear; 0x84 bad handle
+//! 0x1000f OSSetEvent          (ev) → 1, flag=1
+//! 0x10010 OSResetEvent        (ev) → 1, flag=0
+//! 0x10011 OSCloseEvent        (ev) → 1, release slot
+//! 0x10012 OSInitCriticalSection (cs) → 0, magic 0x202 + zeroed counters
+//! 0x10013/14/15 Enter/Leave/DeleteCriticalSection → 0, nesting counter only
+//! 0x10016 OSSetLastError      (err) → 0
+//! 0x10017 OSGetLastError      () → last error (0 = success)
+//! 0x10018 OSCreateMsgQue      (depth) → msgque_t* (magic 0x202, real ring)
+//! 0x10019 OSPostMsgQue        (q,msg) → 1 queued / 0 full
+//! 0x1001a OSSendMsgQue        (q,msg) → same as post (never blocks)
+//! 0x1001b OSPeekMsgQue        (q) → 1 if a message is waiting, else 0
+//! 0x1001c OSGetMsgQue         (q,out) → 1 and *out = msg, 0 if empty
+//! 0x1001d OSCloseMsgQue       (q) → 1
+//! 0x1001e InterruptInitialize (irq,arg,fn) → 1, remembers fn per irq
+//! 0x1001f/20/21/22 Interrupt Enable/Disable/Done/SetMode → 1 (state only)
+//! 0x10023/24 Disable/EnableAutoSync → 0
+//! 0x10025 getvect             (vec) → callable "return 0" stub | 1, stable per
+//!                              vector (the firmware installs it as a default
+//!                              handler and must not land in zeroed RAM)
+//! 0x10026 setvect             (vec,handler) → 0
+//! 0x10027 GetLCDContrast      () → remembered contrast (default 0x40)
+//! 0x10028 SetLCDContrast      (value) → 0, remembered
+//! 0x10029 LCDOn               () → 0, lcd_on = true
+//! 0x1002a LCDOff              () → 0, lcd_on = false
+//! 0x1002b CheckLCDOn          () → 1 while the panel is on, else 0
+//! 0x1002e SetTimer1IntHandler (fn) → 0, remembered
+//! 0x10030 GetTimer1IntHandler () → remembered fn (0 before any set)
+//! 0x10037 lmalloc             (size) → zeroed arena block, 8-byte aligned
+//! 0x10038 lcalloc             (n,size) → n*size zeroed bytes
+//! 0x10039 lrealloc            (ptr,size) → resized block, old bytes preserved
+//! 0x1003a _lfree              (ptr) → ptr; last block rolls the bump pointer back
+//! 0x100a5 GetSysTime          (struct*) → struct*, 8 u16 fields (see below)
+//! 0x100a9 GetLanguageType     () → 1 (English), a plain setting
+//! 0x10119 GetCurrentPathA     () → pointer to "A:\\" (ASCII), stable
+//! 0x10145 AllocBlock          (size) → same as lmalloc (name-only evidence:
+//!                              the reversed prototype is unknown)
+//! ```
+//!
+//! ## Boot-path services (found by measuring, then implemented)
+//!
+//! The order below is the order the 2025 firmware actually calls them during its
+//! early boot; each one was added because a measurement showed it as the next
+//! unimplemented number.
+//!
+//! ```text
+//! 0x102a1 WriteComDebugMsg    (fmt,…) → 0; the format string is kept (max 8) so
+//!                              an HLE boot log can be inspected
+//! 0x10286 _LoadLibraryA       (name) → 0x5d11bd11 for "SDKLIB.DLL" (PrimeShim's
+//!                              magic module handle), 0 for anything else
+//! 0x10287 _GetModuleFileNameA (handle,buf,len) → 0 and writes
+//!                              "A:\WINDOW\SYSTEM\SDKLIB.DLL" for the magic handle
+//! 0x10293 _FindResourceW      (module,name,type) → 0: an HLE image carries no
+//!                              resource section, so nothing is ever found
+//! 0x10297 _FreeLibrary        (handle) → 1 for the magic handle, else 0
+//! 0x102cb GetApplicationHeadInfoA (path,info) → 0 and zeroes the 0x84-byte
+//!                              loader_applet_info_t (no applet ROM spec exists)
+//! 0x1011a ProgramIsRunningA   (path) → 152-byte process descriptor with
+//!                              +0x58 = 1 (running) and +0x70 = the dummy.DAT
+//!                              stream; stable for the whole boot
+//! 0x100c5 _afnsplit           (path,drive*,dir*,base*,suffix*) → FNSPLIT_* mask
+//!                              (0x01 drive, 0x02 dir, 0x04 name, 0x08 suffix) and
+//!                              writes the four DOS 8.3 parts into guest RAM
+//! 0x100c6 _afnmerge           (path*,drive,dir,base,suffix) → mask, rebuilds
+//!                              the path (adds the `:` a bare drive lacks)
+//! 0x100ec _OpenFile           (path,mode) → handle 0x1000+index for the built-in
+//!                              table, 0 (and last error 0x02) otherwise
+//! 0x100ef _CloseFile          (handle) → 1, releases the handle
+//! 0x100cb _filesize           (handle) → size (0: the table carries no bytes)
+//! 0x100f0 _ReadFile           (handle,buf,n) → 0 bytes: every file is empty
+//! 0x100e3 _agetcurdir         (buf,len) → writes "A:\", returns the length
+//! ```
+//!
+//! ## The file table, honestly
+//!
+//! `prime-core` compiles for wasm, so the service layer cannot read host files:
+//! the seam has no byte source. `_OpenFile` therefore serves a tiny in-RAM table
+//! (the drive root, `DUMMY.DAT`, `WINDOW`, `WINDOW\SYSTEM`, `SDKLIB.DLL`) whose
+//! entries all have length 0, which is enough for the firmware's probes to take
+//! its "opened it, it is empty" paths instead of dereferencing a NULL handle.
+//! Plumbing real bytes in needs an accessor on `Bus`/`Soc` (not this file).
+//!
+//! `GetSysTime` fills the 16-byte struct `{Year,Month,DayOfWeek,Day,Hour,
+//! Minute,Second,Milliseconds}` (all `u16`) from a deterministic virtual clock:
+//! the firmware build date 2025-01-31 12:00:00 plus one millisecond per 1000
+//! executed instructions plus accumulated `OSSleep` time. Deterministic output
+//! keeps traces reproducible; nothing reads the host clock.
+//!
+//! # Reporting
+//!
+//! Every distinct number is counted with its first call site. [`usage`] returns
+//! the list in first-hit order, [`report`] renders it, [`unimplemented`] lists
+//! only the gaps. A driver prints it with:
+//!
+//! ```ignore
+//! println!("{}", prime_core::svc::report());
+//! ```
+
+use crate::cpu::Cpu;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// ---------------------------------------------------------------------------
+// ABI / encoding constants
+// ---------------------------------------------------------------------------
+
+/// First SDKLIB service number (`SDKLIB_OSCreateThread`).
+pub const SYS_FIRST: u32 = 0x1_0000;
+/// Last SDKLIB service number in the 2025-15270 veneer table.
+pub const SYS_LAST: u32 = 0x1_02e5;
+
+/// `push {r0}` — first word of every SDKLIB veneer.
+const VENEER_PUSH_R0: u32 = 0xe92d_0001;
+/// `push {lr}` — second word of every SDKLIB veneer.
+const VENEER_PUSH_LR: u32 = 0xe92d_4000;
+
+/// Descriptor magics (refs/primeu2/PrimU/svc_thread.cpp).
+const THREAD_MAGIC: u32 = 0x100;
+const SEMAPHORE_MAGIC: u32 = 0x200;
+const EVENT_MAGIC: u32 = 0x201;
+const CRITSEC_MAGIC: u32 = 0x202;
+const MSGQUE_MAGIC: u32 = 0x202;
+
+/// `wait_result_t` (refs/primeshim/src/system_shim.c, primeu2 svc_thread.cpp).
+const WAIT_TIMEOUT: u32 = 0x82;
+const WAIT_RESOLVED: u32 = 0x83;
+const WAIT_ERROR: u32 = 0x84;
+
+/// Firmware last-error codes.
+const OS_ERR_OK: u32 = 0;
+const OS_ERR_NO_MEMORY: u32 = 0x66;
+const OS_ERR_INVALID_HANDLE: u32 = 0x6e;
+
+/// Descriptor sizes from the reversed structures.
+const THREAD_SIZE: u32 = 0x54;
+const SEMAPHORE_SIZE: u32 = 0x14;
+const EVENT_SIZE: u32 = 0x10;
+const CRITSEC_SIZE: u32 = 0x14;
+const MSGQUE_SIZE: u32 = 0x20;
+/// Magic module handle PrimeShim returns for its SDKLIB image.
+const SDKLIB_MODULE: u32 = 0x5d11_bd11;
+/// `loader_applet_info_t` size (refs/primeshim/src/filesystem.c).
+const APPLET_INFO_SIZE: u32 = 0x84;
+/// `PROGRAM_IS_RUNNINGA`'s process descriptor size (refs/primeshim/src/system_shim.c).
+const PROCESS_DESC_SIZE: u32 = 152;
+/// `_OpenFile` failure code we report (`OS_ERR_FILE_NOT_FOUND`).
+const OS_ERR_FILE_NOT_FOUND: u32 = 0x02;
+
+/// `THREAD_PRIORITY_NORMAL` (primeu2 common.h).
+const THREAD_PRIORITY_NORMAL: u32 = 8;
+/// Flag bit in `thread_t::flags` meaning "created but not started".
+const THREAD_FLAG_DEFERRED: u32 = 0x08;
+
+/// Size of the rolling "most recent calls" window.
+pub const RECENT_LEN: usize = 8;
+
+/// Bump arena reserved for HLE objects, below the firmware stack.
+const ARENA_BYTES: u32 = 4 * 1024 * 1024;
+/// Stack headroom kept free above the arena (soc.rs puts sp at `ram_end - 0x1000`).
+const STACK_RESERVE: u32 = 0x0004_0000;
+/// Bytes of the executable window reserved for the "return 0" stub page.
+const STUB_MARGIN: u32 = 0x100;
+/// Bytes per stub cell (two words used, room for a Thumb tail).
+const STUB_CELL: u32 = 16;
+/// Stub cells: 0 = generic (`getvect`), 1..=5 = one per object kind.
+const STUB_PAGE_SLOTS: usize = 6;
+/// How many object-slot fills the journal keeps.
+const SLOT_JOURNAL: usize = 32;
+
+/// Token stored in `Cpu::svc_heap` identifying *this* boot of the service layer.
+///
+/// The seam gives us one spare `u32` on the CPU. We use it as a generation
+/// stamp instead of an allocator cursor: the allocator state lives in [`State`]
+/// and needs to be dropped when a new CPU starts (`Soc::boot`), which is what a
+/// generation mismatch means. Reading 0x0005e4c1 in a register dump therefore
+/// says "service layer initialised for this boot".
+const GENERATION: u32 = 0x0005_e4c1;
+
+// ---------------------------------------------------------------------------
+// Public reporting surface
+// ---------------------------------------------------------------------------
+
+/// One row of the service-usage table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceUse {
+    /// SDKLIB number as issued by the firmware (`0x10008` …).
+    pub number: u32,
+    /// Symbol from `refs/primeshim/tools/interruptmap.txt`.
+    pub name: &'static str,
+    /// How many times the firmware called it.
+    pub count: u32,
+    /// `pc` of the first call (the veneer, i.e. the `svc` instruction).
+    pub first_pc: u32,
+    /// False when we only counted the call and returned 0.
+    pub implemented: bool,
+}
+
+impl std::fmt::Display for ServiceUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "0x{:05x} {:<32} x{:<6} first@0x{:08x}{}",
+            self.number,
+            self.name,
+            self.count,
+            self.first_pc,
+            if self.implemented { "" } else { "  <-- UNIMPLEMENTED" }
+        )
+    }
+}
+
+/// One entry of the rolling "most recent calls" window.
+///
+/// Kept because every wall this layer has hit so far was explained by the two
+/// or three calls *immediately before* the fault, not by the aggregate table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentCall {
+    /// `pc` of the `svc` instruction (the veneer).
+    pub pc: u32,
+    pub number: u32,
+    /// `r0..r3` as the caller supplied them.
+    pub args: [u32; 4],
+    /// What we returned in `r0`.
+    pub ret: u32,
+    /// First-hit services only: index in [`usage`] order, for cross-reference.
+    pub ordinal: u32,
+}
+
+impl std::fmt::Display for RecentCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "svc 0x{:05x} {:<32} pc=0x{:08x} (0x{:08x},0x{:08x},0x{:08x},0x{:08x}) -> 0x{:08x}",
+            self.number,
+            name(self.number),
+            self.pc,
+            self.args[0],
+            self.args[1],
+            self.args[2],
+            self.args[3],
+            self.ret
+        )
+    }
+}
+
+/// One word we placed inside a guest struct, and which service did it.
+///
+/// The journal exists because the only way to answer "who left this slot zero?"
+/// is to know who fills it: every object word with a pointer or a magic in it
+/// is recorded here, addressable as `object + offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotFill {
+    /// Guest address of the struct.
+    pub object: u32,
+    /// Byte offset inside the struct.
+    pub offset: u32,
+    pub value: u32,
+    /// Which service/fill wrote it (`"dispatch"`, `"magic"`, `"getvect"`, …).
+    pub service: &'static str,
+}
+
+impl std::fmt::Display for SlotFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "0x{:08x}+0x{:<3x} = 0x{:08x}  ({})",
+            self.object, self.offset, self.value, self.service
+        )
+    }
+}
+
+/// Every object slot the layer has filled, oldest first (bounded).
+pub fn slots() -> Vec<SlotFill> {
+    STATE.with(|cell| cell.borrow().slots.clone())
+}
+
+/// The last [`RECENT_LEN`] service calls, oldest first.
+pub fn recent() -> Vec<RecentCall> {
+    STATE.with(|cell| {
+        let st = cell.borrow();
+        let mut out: Vec<RecentCall> = st.recent.iter().copied().collect();
+        out.sort_by_key(|c| c.ordinal);
+        out
+    })
+}
+
+/// The last `n` service calls, oldest first — the "what was the firmware doing
+/// right before it died" window.
+pub fn recent_tail(n: usize) -> Vec<RecentCall> {
+    let mut all = recent();
+    let cut = all.len().saturating_sub(n);
+    all.split_off(cut)
+}
+
+/// Symbol name for a service number, or `"unknown"` outside the map.
+pub fn name(number: u32) -> &'static str {
+    let idx = number.wrapping_sub(SYS_FIRST) as usize;
+    NAMES.get(idx).copied().unwrap_or("unknown")
+}
+
+/// Every distinct service the firmware has called, in first-hit order.
+pub fn usage() -> Vec<ServiceUse> {
+    STATE.with(|cell| cell.borrow().usage())
+}
+
+/// Only the services we have not implemented yet, in first-hit order.
+pub fn unimplemented() -> Vec<ServiceUse> {
+    usage().into_iter().filter(|u| !u.implemented).collect()
+}
+
+/// Human-readable "services used" table plus the next gap.
+pub fn report() -> String {
+    let all = usage();
+    if all.is_empty() {
+        return "BESTA services: none called yet".to_string();
+    }
+    let calls: u32 = all.iter().map(|u| u.count).sum();
+    let mut out = format!(
+        "BESTA services: {} distinct numbers, {} calls, in first-hit order:\n",
+        all.len(),
+        calls
+    );
+    for row in &all {
+        out.push_str("  ");
+        out.push_str(&row.to_string());
+        out.push('\n');
+    }
+    out.push_str("last calls (oldest first):\n");
+    for call in recent_tail(8) {
+        out.push_str("  ");
+        out.push_str(&call.to_string());
+        out.push('\n');
+    }
+    if !slots().is_empty() {
+        out.push_str("object slots filled (oldest first):
+");
+        for slot in slots().iter().rev().take(6).collect::<Vec<_>>().iter().rev() {
+            out.push_str("  ");
+            out.push_str(&slot.to_string());
+            out.push('\n');
+        }
+    }
+    match all.iter().find(|u| !u.implemented) {
+        Some(first) => out.push_str(&format!(
+            "next unimplemented: 0x{:05x} {} (first seen at 0x{:08x})\n",
+            first.number, first.name, first.first_pc
+        )),
+        None => out.push_str("next unimplemented: none — every number hit so far is modelled\n"),
+    }
+    out
+}
+
+/// Forget all service state (counters, objects, arena). Call this when a
+/// driver boots a second image in the same process without a fresh `Cpu`.
+pub fn reset() {
+    STATE.with(|cell| cell.borrow_mut().clear());
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Thread,
+    Semaphore,
+    Event,
+    CritSec,
+    MsgQue,
+}
+
+/// An object living in guest RAM.
+#[derive(Debug, Clone, Copy)]
+struct Obj {
+    addr: u32,
+    kind: Kind,
+    /// Free-form per-kind value (`thread_t` start function, message depth, …).
+    aux: u32,
+}
+
+/// One message queue: the descriptor lives in guest RAM, the ring beside it.
+struct Queue {
+    addr: u32,
+    msgs: Vec<u32>,
+    capacity: u32,
+}
+
+struct State {
+    generation: u32,
+    arena_start: u32,
+    arena_end: u32,
+    bump: u32,
+    objects: Vec<Obj>,
+    /// Live blocks handed out by `lmalloc`/`AllocBlock`: (addr, size).
+    blocks: Vec<(u32, u32)>,
+    queues: Vec<Queue>,
+    /// First-hit order and per-entry counters.
+    order: Vec<u32>,
+    counts: Vec<u32>,
+    first_pc: Vec<u32>,
+    implemented: Vec<bool>,
+    /// irq → handler, vector → handler.
+    irq_handlers: Vec<(u32, u32)>,
+    vectors: Vec<(u32, u32)>,
+    timer1_handler: u32,
+    lcd_on: bool,
+    contrast: u32,
+    last_error: u32,
+    /// Address of the dual-state "return 0" handler stub, 0 until built.
+    stub: u32,
+    /// Idempotent strings handed to the guest: (tag, addr).
+    strings: Vec<(u32, u32)>,
+    /// Virtual milliseconds accumulated by `OSSleep`.
+    slept_ms: u64,
+    /// Tiny in-RAM file table: `(normalised name, size)`. No bytes: the crate
+    /// stays pure so it can also be compiled to wasm, so a real byte source has
+    /// to be plumbed through the seam before files can carry contents.
+    files: Vec<(String, u32)>,
+    /// Open file handles: `(handle, file index, position)`.
+    open_files: Vec<(u32, usize, u32)>,
+    /// Format strings seen by `WriteComDebugMsg`, newest last (max 8).
+    debug_log: Vec<String>,
+    /// Stable 152-byte process descriptor from `ProgramIsRunningA`.
+    process_desc: u32,
+    /// Rolling window of the most recent calls, oldest first.
+    recent: VecDeque<RecentCall>,
+    /// Journal of pointer/word fills inside guest structs, oldest first.
+    slots: Vec<SlotFill>,
+    /// Monotonic call counter, used to order `recent`.
+    call_seq: u32,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            arena_start: 0,
+            arena_end: 0,
+            bump: 0,
+            objects: Vec::new(),
+            blocks: Vec::new(),
+            queues: Vec::new(),
+            order: Vec::new(),
+            counts: Vec::new(),
+            first_pc: Vec::new(),
+            implemented: Vec::new(),
+            irq_handlers: Vec::new(),
+            vectors: Vec::new(),
+            timer1_handler: 0,
+            lcd_on: true,
+            contrast: 0x40,
+            last_error: 0,
+            stub: 0,
+            strings: Vec::new(),
+            slept_ms: 0,
+            files: Vec::new(),
+            open_files: Vec::new(),
+            debug_log: Vec::new(),
+            process_desc: 0,
+            recent: VecDeque::new(),
+            slots: Vec::new(),
+            call_seq: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        let keep_gen = std::mem::replace(self, State::new());
+        self.generation = keep_gen.generation;
+    }
+
+    fn usage(&self) -> Vec<ServiceUse> {
+        self.order
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| ServiceUse {
+                number: n,
+                name: name(n),
+                count: self.counts[i],
+                first_pc: self.first_pc[i],
+                implemented: self.implemented[i],
+            })
+            .collect()
+    }
+
+    /// Initialise (or re-initialise) the state for the CPU we are dispatching
+    /// on. Cheap on the hot path: one comparison when the generation matches.
+    fn sync(&mut self, cpu: &mut Cpu) {
+        if self.generation == GENERATION && cpu.svc_heap == GENERATION {
+            return;
+        }
+        self.clear();
+        self.generation = GENERATION;
+        // Stamp the CPU so the *next* boot (a fresh `Soc`, hence `svc_heap`
+        // back to 0) is detectable as a new machine.
+        cpu.svc_heap = GENERATION;
+        let base = cpu.bus.base;
+        let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
+        // Keep the arena below the firmware stack and above the image, so an
+        // object pointer can never alias code or the guest's own stack.
+        let mut end = ram_end.saturating_sub(STACK_RESERVE);
+        let mut start = end.saturating_sub(ARENA_BYTES);
+        let floor = cpu.image_end.max(base);
+        if start < floor {
+            start = floor;
+        }
+        if end <= start {
+            end = start.saturating_add(ARENA_BYTES);
+        }
+        self.arena_start = start;
+        self.arena_end = end;
+        self.bump = start;
+    }
+
+    // -- allocation ---------------------------------------------------------
+
+    /// Bump-allocate `size` zeroed bytes, 8-byte aligned. `None` when the
+    /// arena is exhausted (reported as a NULL handle, the guest's own OOM path).
+    fn alloc(&mut self, cpu: &mut Cpu, size: u32) -> Option<u32> {
+        let size = (size.max(8) + 7) & !7;
+        let addr = self.bump;
+        let next = addr.checked_add(size)?;
+        if next > self.arena_end {
+            return None;
+        }
+        self.bump = next;
+        for off in (0..size).step_by(4) {
+            cpu.bus.write32(addr + off, 0);
+        }
+        Some(addr)
+    }
+
+    /// Allocate a descriptor with a non-zero magic word.
+    /// Allocate a descriptor and give it a callable first word plus its magic.
+    ///
+    /// Object layout (each object is a real RAM struct, not a fake handle):
+    ///
+    /// | object      | +0x00                | magic slot | other fields |
+    /// |-------------|----------------------|------------|--------------|
+    /// | thread      | dispatch stub \| 1    | +0x04 0x100 | +0x0c exit, +0x10 err, +0x18 fn, +0x24 stack, +0x20 flags, +0x22 prio |
+    /// | semaphore   | dispatch stub \| 1    | +0x04 0x200 | +0x08 count  |
+    /// | event       | dispatch stub \| 1    | +0x0c 0x201 | +0x04 flag, +0x08 latch_on |
+    /// | message q   | dispatch stub \| 1    | +0x0c 0x202 | +0x04 depth, +0x08 capacity |
+    /// | critical s. | dispatch stub \| 1    | +0x04 0x202 | +0x08 depth, +0x0c owner |
+    ///
+    /// The magic keeps the value PrimeShim/PrimU reverse-engineered (it is what
+    /// the firmware compares against) but no longer occupies the first word: a
+    /// branch through `0x201` would fault, a branch through this stub returns 0.
+    /// Every slot filled here is journalled by [`slots`].
+    fn object(&mut self, cpu: &mut Cpu, kind: Kind, size: u32, magic: u32) -> Option<u32> {
+        let addr = self.alloc(cpu, size)?;
+        let dispatch = self.dispatch(cpu, kind);
+        if dispatch == 0 {
+            return None;
+        }
+        let magic_at = match kind {
+            Kind::Thread | Kind::Semaphore => 0x04,
+            Kind::Event | Kind::MsgQue => 0x0c,
+            Kind::CritSec => 0x04,
+        };
+        cpu.bus.write32(addr, dispatch);
+        cpu.bus.write32(addr + magic_at, magic);
+        self.journal(addr, 0, dispatch, "dispatch");
+        self.journal(addr, magic_at, magic, "magic");
+        self.objects.push(Obj { addr, kind, aux: 0 });
+        Some(addr)
+    }
+
+    /// Record one pointer/word we placed inside a guest struct.
+    fn journal(&mut self, object: u32, offset: u32, value: u32, service: &'static str) {
+        if self.slots.len() == SLOT_JOURNAL {
+            self.slots.remove(0);
+        }
+        self.slots.push(SlotFill { object, offset, value, service });
+    }
+
+    fn find(&self, addr: u32, kind: Kind) -> Option<usize> {
+        self.objects.iter().position(|o| o.addr == addr && o.kind == kind)
+    }
+
+    fn is_object(&self, addr: u32, kind: Kind) -> bool {
+        self.find(addr, kind).is_some()
+    }
+
+    /// Stable string in guest RAM (idempotent per `tag`).
+    fn cstr(&mut self, cpu: &mut Cpu, tag: u32, text: &str) -> u32 {
+        if let Some((_, addr)) = self.strings.iter().find(|(t, _)| *t == tag) {
+            return *addr;
+        }
+        let size = (text.len() as u32 + 8) & !7;
+        let addr = match self.alloc(cpu, size) {
+            Some(a) => a,
+            None => return 0,
+        };
+        for (i, b) in text.as_bytes().iter().enumerate() {
+            cpu.bus.write8(addr + i as u32, *b as u32);
+        }
+        cpu.bus.write8(addr + text.len() as u32, 0);
+        self.strings.push((tag, addr));
+        addr
+    }
+
+    /// Look up (or lazily open) a file in the built-in table.
+    fn open_file(&mut self, name: &str) -> u32 {
+        if self.files.is_empty() {
+            // What the shim's runtime supplies, minus the bytes: the firmware
+            // needs the current directory and its data file to exist so that
+            // "file not found" paths are not taken before they have to be.
+            for (name, size) in [
+                ("A:\\", 0u32),
+                ("A:\\DUMMY.DAT", 0),
+                ("A:\\WINDOW", 0),
+                ("A:\\WINDOW\\SYSTEM", 0),
+                ("A:\\WINDOW\\SYSTEM\\SDKLIB.DLL", 0),
+            ] {
+                self.files.push((name.to_string(), size));
+            }
+        }
+        let key = normalise_path(name);
+        let index = match self.files.iter().position(|(n, _)| *n == key) {
+            Some(index) => index,
+            None => return 0,
+        };
+        if let Some((handle, _, _)) = self.open_files.iter().find(|(_, i, _)| *i == index) {
+            return *handle;
+        }
+        let handle = 0x1000 + index as u32;
+        self.open_files.push((handle, index, 0));
+        handle
+    }
+
+    fn file_size(&self, handle: u32) -> u32 {
+        self.open_files
+            .iter()
+            .find(|(h, _, _)| *h == handle)
+            .and_then(|(_, index, _)| self.files.get(*index))
+            .map(|(_, size)| *size)
+            .unwrap_or(0)
+    }
+
+    /// The handler stub the firmware may install as a default vector and call.
+    ///
+    /// Two words that behave as "return 0" in *both* instruction sets:
+    /// ARM reads `47702000` (`andmi r2, r0, r0`, a no-op unless the MI flag is
+    /// set) then `e12fff1e` (`bx lr`); Thumb reads `2000` (`movs r0, #0`) then
+    /// `4770` (`bx lr`). We prefer an address inside the executable window
+    /// (just past the loaded payload) and fall back to the arena.
+    /// Where the "return 0" stubs live: `STUB_PAGE_SLOTS` 16-byte cells, one
+    /// per callback kind (plus one generic cell for `getvect`).
+    ///
+    /// Preferred location is the slack between the loaded payload and the end of
+    /// the executable window, because the interpreter only executes addresses
+    /// inside that window; the arena is the fallback. Each cell is two words
+    /// that behave as "return 0" in *both* instruction sets:
+    ///
+    /// ```text
+    ///   word 0  0x47702000   ARM: andmi r2,r0,r0 (no-op)  |  Thumb: movs r0,#0 ; bx lr
+    ///   word 1  0xe12fff1e   ARM: bx lr
+    /// ```
+    ///
+    /// The address handed to the guest has bit 0 set so `blx` enters Thumb.
+    fn stub(&mut self, cpu: &mut Cpu, slot: usize) -> u32 {
+        if self.stub == 0 {
+            let base = cpu.bus.base;
+            let window = cpu.image_end.saturating_sub(STUB_MARGIN) & !0xf;
+            let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
+            let span = (STUB_PAGE_SLOTS as u32) * STUB_CELL;
+            // Only use the window when the bytes are untouched RAM: the loader
+            // leaves the tail of the executable window zero, while a loaded
+            // payload or live BSS would show data here.
+            // Walk down from the top of the window looking for `span` untouched
+            // (all-zero) bytes: a stub has to be *executable*, so it must live
+            // inside the window the interpreter allows, and it must not clobber
+            // loaded data or live BSS. 256 probes (4 KiB) is plenty for the
+            // images seen so far; the arena is the fallback.
+            let mut page = 0u32;
+            let mut addr = window;
+            let mut probes = 0;
+            while addr >= base && addr + span <= ram_end && addr + span > addr && probes < 256 {
+                if (0..span).step_by(4).all(|off| cpu.bus.read32(addr + off) == 0) {
+                    page = addr;
+                    break;
+                }
+                addr = addr.saturating_sub(16);
+                probes += 1;
+            }
+            let page = if page != 0 {
+                page
+            } else {
+                // No slack past the payload: keep the stub page in the arena
+                // (callable only once execution is allowed outside the window).
+                match self.alloc(cpu, span) {
+                    Some(a) => a,
+                    None => return 0,
+                }
+            };
+            for slot in 0..STUB_PAGE_SLOTS as u32 {
+                let cell = page + slot * STUB_CELL;
+                cpu.bus.write32(cell, 0x4770_2000);
+                cpu.bus.write32(cell + 4, 0xe12f_ff1e);
+                cpu.bus.write32(cell + 8, 0x0000_4770);
+                cpu.bus.write32(cell + 12, 0x0000_2000);
+            }
+            self.stub = page;
+        }
+        (self.stub + (slot as u32 % STUB_PAGE_SLOTS as u32) * STUB_CELL) | 1
+    }
+
+    /// Dispatch pointer stored in an object's first word: a real, executable
+    /// address for that kind, so a `blx [object]` lands in Thumb code that
+    /// returns 0 instead of jumping to a magic constant like 0x201.
+    fn dispatch(&mut self, cpu: &mut Cpu, kind: Kind) -> u32 {
+        let slot = match kind {
+            Kind::Thread => 1,
+            Kind::Semaphore => 2,
+            Kind::Event => 3,
+            Kind::CritSec => 4,
+            Kind::MsgQue => 5,
+        };
+        self.stub(cpu, slot)
+    }
+
+    // -- call accounting ----------------------------------------------------
+
+    fn record(&mut self, call: RecentCall) {
+        if self.recent.len() == RECENT_LEN {
+            self.recent.pop_front();
+        }
+        self.call_seq = self.call_seq.wrapping_add(1);
+        self.recent.push_back(RecentCall { ordinal: self.call_seq, ..call });
+    }
+
+    fn note_call(&mut self, pc: u32, number: u32, implemented: bool) {
+        if let Some(i) = self.order.iter().position(|n| *n == number) {
+            self.counts[i] = self.counts[i].saturating_add(1);
+            // A number may gain an implementation while a run is in flight
+            // (hot-reload of behaviour during development); keep the latest.
+            self.implemented[i] = implemented;
+            return;
+        }
+        self.order.push(number);
+        self.counts.push(1);
+        self.first_pc.push(pc);
+        self.implemented.push(implemented);
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::new());
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Whether the service layer owns the BESTA gate return.
+///
+/// `true` (default) means [`dispatch`] tears down the `push {r0} ; push {lr}`
+/// frame and continues at the pushed return address. A driver that models the
+/// same convention itself (`Soc::besta_gates`) can hand ownership back:
+///
+/// ```ignore
+/// prime_core::svc::set_gate_return(false);
+/// ```
+///
+/// The service layer should normally keep it, because only a service knows
+/// whether it returns at all (`OSExitThread`, `SysPowerOff`, a future blocking
+/// wait). `Soc::gate_return` already defers to a dispatcher that redirected
+/// `pc`, so the two models never double-pop the frame.
+static GATE_RETURN: AtomicBool = AtomicBool::new(true);
+
+/// Hand the BESTA gate return to (or take it back from) the driver.
+pub fn set_gate_return(on: bool) {
+    GATE_RETURN.store(on, Ordering::Relaxed);
+}
+
+/// Dispatch one service call. Returns the value for `r0`.
+///
+/// The CPU sets `r0` from our return value; on the way out we may also perform
+/// the veneer's exception return (pop 2 words, `pc = [sp]`), which is what the
+/// firmware's call ABI requires.
+pub fn dispatch(cpu: &mut Cpu, pc: u32, number: u32) -> u32 {
+    if cpu.svc_calls.len() < 4096 {
+        cpu.svc_calls.push((pc, number));
+    }
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.sync(cpu);
+        let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
+        let (value, implemented) = invoke(&mut st, cpu, pc, number);
+        st.note_call(pc, number, implemented);
+        st.record(RecentCall { pc, number, args, ret: value, ordinal: 0 });
+        if GATE_RETURN.load(Ordering::Relaxed) && veneer_returns_to_caller(cpu, pc) {
+            let sp = cpu.r[13];
+            let ret = cpu.bus.read32(sp);
+            cpu.r[13] = sp.wrapping_add(8);
+            cpu.set_pc_and_state(ret);
+        }
+        value
+    })
+}
+
+/// True when the `svc` at `pc` sits in a `push {r0} ; push {lr} ; svc` veneer,
+/// in which case the service must return to `[sp]` instead of `pc + 4`.
+fn veneer_returns_to_caller(cpu: &mut Cpu, pc: u32) -> bool {
+    if pc < 8 {
+        return false;
+    }
+    let sp = cpu.r[13];
+    if sp < cpu.bus.base || sp.wrapping_add(8) > cpu.bus.base.wrapping_add(cpu.bus.ram.len() as u32) {
+        return false;
+    }
+    cpu.bus.read32(pc - 4) == VENEER_PUSH_LR && cpu.bus.read32(pc - 8) == VENEER_PUSH_R0
+}
+
+impl Cpu {
+    /// Set `pc` from an exception-return address, honouring the interworking
+    /// bit. The interpreter derives the instruction set from CPSR.T.
+    fn set_pc_and_state(&mut self, target: u32) {
+        const T_BIT: u32 = 1 << 5;
+        if target & 1 != 0 {
+            self.cpsr |= T_BIT;
+            self.r[15] = target & !1;
+        } else {
+            self.cpsr &= !T_BIT;
+            self.r[15] = target & !1;
+        }
+    }
+}
+
+/// Service arguments: `r0..r3`, then the caller's stack above the 8-byte
+/// veneer frame (`[sp+8]`, `[sp+12]`, …).
+fn arg(cpu: &mut Cpu, sp: u32, index: u32) -> u32 {
+    match index {
+        0..=3 => cpu.r[index as usize],
+        n => cpu.bus.read32(sp.wrapping_add(8 + 4 * (n - 4))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The service implementations
+// ---------------------------------------------------------------------------
+
+/// Service numbers, named after `refs/primeshim/tools/interruptmap.txt`.
+mod s {
+    pub const OS_CREATE_THREAD: u32 = 0x10000;
+    pub const OS_TERMINATE_THREAD: u32 = 0x10001;
+    pub const OS_SET_THREAD_PRIORITY: u32 = 0x10002;
+    pub const OS_GET_THREAD_PRIORITY: u32 = 0x10003;
+    pub const OS_SUSPEND_THREAD: u32 = 0x10004;
+    pub const OS_RESUME_THREAD: u32 = 0x10005;
+    pub const OS_WAKEUP_THREAD: u32 = 0x10006;
+    pub const OS_EXIT_THREAD: u32 = 0x10007;
+    pub const OS_SLEEP: u32 = 0x10008;
+    pub const OS_CREATE_SEMAPHORE: u32 = 0x10009;
+    pub const OS_WAIT_SEMAPHORE: u32 = 0x1000a;
+    pub const OS_RELEASE_SEMAPHORE: u32 = 0x1000b;
+    pub const OS_CLOSE_SEMAPHORE: u32 = 0x1000c;
+    pub const OS_CREATE_EVENT: u32 = 0x1000d;
+    pub const OS_WAIT_EVENT: u32 = 0x1000e;
+    pub const OS_SET_EVENT: u32 = 0x1000f;
+    pub const OS_RESET_EVENT: u32 = 0x10010;
+    pub const OS_CLOSE_EVENT: u32 = 0x10011;
+    pub const OS_INIT_CRITICAL: u32 = 0x10012;
+    pub const OS_ENTER_CRITICAL: u32 = 0x10013;
+    pub const OS_LEAVE_CRITICAL: u32 = 0x10014;
+    pub const OS_DELETE_CRITICAL: u32 = 0x10015;
+    pub const OS_SET_LAST_ERROR: u32 = 0x10016;
+    pub const OS_GET_LAST_ERROR: u32 = 0x10017;
+    pub const OS_CREATE_MSGQUE: u32 = 0x10018;
+    pub const OS_POST_MSGQUE: u32 = 0x10019;
+    pub const OS_SEND_MSGQUE: u32 = 0x1001a;
+    pub const OS_PEEK_MSGQUE: u32 = 0x1001b;
+    pub const OS_GET_MSGQUE: u32 = 0x1001c;
+    pub const OS_CLOSE_MSGQUE: u32 = 0x1001d;
+    pub const INTERRUPT_INITIALIZE: u32 = 0x1001e;
+    pub const INTERRUPT_ENABLE: u32 = 0x1001f;
+    pub const INTERRUPT_DISABLE: u32 = 0x10020;
+    pub const INTERRUPT_DONE: u32 = 0x10021;
+    pub const INTERRUPT_SET_MODE: u32 = 0x10022;
+    pub const DISABLE_AUTOSYNC: u32 = 0x10023;
+    pub const ENABLE_AUTOSYNC: u32 = 0x10024;
+    pub const GETVECT: u32 = 0x10025;
+    pub const SETVECT: u32 = 0x10026;
+    pub const GET_LCD_CONTRAST: u32 = 0x10027;
+    pub const SET_LCD_CONTRAST: u32 = 0x10028;
+    pub const LCD_ON: u32 = 0x10029;
+    pub const LCD_OFF: u32 = 0x1002a;
+    pub const CHECK_LCD_ON: u32 = 0x1002b;
+    pub const SET_TIMER1_HANDLER: u32 = 0x1002e;
+    pub const GET_TIMER1_HANDLER: u32 = 0x10030;
+    pub const LMALLOC: u32 = 0x10037;
+    pub const LCALLOC: u32 = 0x10038;
+    pub const LREALLOC: u32 = 0x10039;
+    pub const LFREE: u32 = 0x1003a;
+    pub const GET_SYS_TIME: u32 = 0x100a5;
+    pub const GET_LANGUAGE_TYPE: u32 = 0x100a9;
+    pub const GET_CURRENT_PATH_A: u32 = 0x10119;
+    pub const ALLOC_BLOCK: u32 = 0x10145;
+    // boot-path services discovered by measurement (see the module docs)
+    pub const PROGRAM_IS_RUNNING_A: u32 = 0x1011a;
+    pub const AFN_SPLIT: u32 = 0x100c5;
+    pub const AFN_MERGE: u32 = 0x100c6;
+    pub const AGETCURDIR: u32 = 0x100e3;
+    pub const OPEN_FILE: u32 = 0x100ec;
+    pub const CLOSE_FILE: u32 = 0x100ef;
+    pub const READ_FILE: u32 = 0x100f0;
+    pub const FILESIZE: u32 = 0x100cb;
+    pub const GET_MODULE_FILE_NAME_A: u32 = 0x10287;
+    pub const LOAD_LIBRARY_A: u32 = 0x10286;
+    pub const GET_APPLICATION_HEAD_INFO_A: u32 = 0x102cb;
+    pub const WRITE_COM_DEBUG_MSG: u32 = 0x102a1;
+    pub const FIND_RESOURCE_W: u32 = 0x10293;
+    pub const FREE_LIBRARY: u32 = 0x10297;
+}
+
+// ---- guest strings ------------------------------------------------------
+
+/// Read a NUL-terminated guest string, bounded by `max` bytes.
+fn read_cstr(cpu: &mut Cpu, addr: u32, max: usize) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for i in 0..max {
+        let b = cpu.bus.read8(addr + i as u32) & 0xff;
+        if b == 0 {
+            break;
+        }
+        out.push(b as u8 as char);
+    }
+    out
+}
+
+/// Write a NUL-terminated guest string, never past `cap` bytes (including the
+/// terminator). Returns the number of characters stored.
+fn write_cstr(cpu: &mut Cpu, addr: u32, text: &str, cap: usize) -> usize {
+    if addr == 0 || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    for (i, b) in bytes[..n].iter().enumerate() {
+        cpu.bus.write8(addr + i as u32, *b as u32);
+    }
+    cpu.bus.write8(addr + n as u32, 0);
+    n
+}
+
+/// DOS path normalisation: upper case, `/` → `\`, no trailing separator except
+/// for a bare drive root (`A:\`).
+fn normalise_path(path: &str) -> String {
+    let mut out = String::new();
+    let mut last_sep = false;
+    for ch in path.chars() {
+        let ch = if ch == '/' { '\\' } else { ch };
+        if ch == '\\' {
+            if last_sep {
+                continue;
+            }
+            last_sep = true;
+        } else {
+            last_sep = false;
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    if out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+// ---- DOS 8.3 name split / merge (refs/primeshim/src/filesystem.c) -------
+
+const FNSPLIT_DRIVE: u32 = 0x01;
+const FNSPLIT_DIR: u32 = 0x02;
+const FNSPLIT_FILENAME: u32 = 0x04;
+const FNSPLIT_SUFFIX: u32 = 0x08;
+const DOS_PATHNAME_MAX: usize = 260;
+const DOS_DIRNAME_MAX: usize = 256;
+const DOS_BASENAME_MAX: usize = 9;
+const DOS_SUFFIX_MAX: usize = 4;
+
+/// Split `path` into drive / directory / basename / suffix, writing whichever
+/// of the four guest buffers are non-NULL. Returns the `FNSPLIT_*` mask of the
+/// parts that were found — the firmware uses it to decide what it got.
+fn afn_split(
+    cpu: &mut Cpu,
+    path: &str,
+    drive: u32,
+    dirname: u32,
+    basename: u32,
+    suffix: u32,
+) -> u32 {
+    let mut result = 0u32;
+    let mut rest = path;
+    if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+        if drive != 0 {
+            write_cstr(cpu, drive, &rest[..2], 3);
+        }
+        result |= FNSPLIT_DRIVE;
+        rest = &rest[2..];
+    }
+    let last_slash = rest.rfind(['\\', '/']);
+    let last_dot = rest.rfind('.');
+    let stem_end = match last_dot {
+        Some(dot) if last_slash.map_or(true, |slash| dot > slash) => Some(dot),
+        _ => None,
+    };
+    let stem_start = last_slash.map_or(0, |slash| slash + 1);
+    if basename != 0 {
+        let end = stem_end.unwrap_or(rest.len());
+        if end > stem_start {
+            write_cstr(cpu, basename, &rest[stem_start..end], DOS_BASENAME_MAX);
+            result |= FNSPLIT_FILENAME;
+        } else {
+            write_cstr(cpu, basename, "", DOS_BASENAME_MAX);
+        }
+    }
+    if let Some(dot) = stem_end {
+        if suffix != 0 {
+            write_cstr(cpu, suffix, &rest[dot..], DOS_SUFFIX_MAX);
+        }
+        result |= FNSPLIT_SUFFIX;
+    } else if suffix != 0 {
+        write_cstr(cpu, suffix, "", DOS_SUFFIX_MAX);
+    }
+    if let Some(slash) = last_slash {
+        if dirname != 0 {
+            write_cstr(cpu, dirname, &rest[..=slash], DOS_DIRNAME_MAX);
+        }
+        result |= FNSPLIT_DIR;
+    } else if dirname != 0 {
+        write_cstr(cpu, dirname, "", DOS_DIRNAME_MAX);
+    }
+    result
+}
+
+/// Rebuild a DOS path from its parts; a drive without `:` gains one.
+fn afn_merge(cpu: &mut Cpu, path: u32, drive: &str, dirname: &str, basename: &str, suffix: &str) -> u32 {
+    if path == 0 {
+        return 0;
+    }
+    let mut out = String::new();
+    let mut result = 0u32;
+    if !drive.is_empty() {
+        out.push_str(drive);
+        if !out.ends_with(':') {
+            out.push(':');
+        }
+        result |= FNSPLIT_DRIVE;
+    }
+    if !dirname.is_empty() {
+        out.push_str(dirname);
+        result |= FNSPLIT_DIR;
+    }
+    if !basename.is_empty() {
+        out.push_str(basename);
+        result |= FNSPLIT_FILENAME;
+    }
+    if !suffix.is_empty() {
+        out.push_str(suffix);
+        result |= FNSPLIT_SUFFIX;
+    }
+    write_cstr(cpu, path, &out, DOS_PATHNAME_MAX);
+    result
+}
+
+/// Run one service. Returns `(value_for_r0, implemented)`.
+fn invoke(st: &mut State, cpu: &mut Cpu, _pc: u32, number: u32) -> (u32, bool) {
+    let sp = cpu.r[13];
+    let a0 = arg(cpu, sp, 0);
+    let a1 = arg(cpu, sp, 1);
+    let a2 = arg(cpu, sp, 2);
+    let a3 = arg(cpu, sp, 3);
+
+    match number {
+        // ---- threads ------------------------------------------------------
+        s::OS_CREATE_THREAD => {
+            if a0 == 0 {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (0, true);
+            }
+            let addr = match st.object(cpu, Kind::Thread, THREAD_SIZE, THREAD_MAGIC) {
+                Some(addr) => addr,
+                None => {
+                    st.last_error = OS_ERR_NO_MEMORY;
+                    return (0, true);
+                }
+            };
+            cpu.bus.write32(addr + 0x0c, 0); // exit code
+            cpu.bus.write32(addr + 0x10, OS_ERR_OK); // last error
+            cpu.bus.write32(addr + 0x18, a0); // entry point
+            cpu.bus.write32(addr + 0x1c, a1); // user argument
+            cpu.bus.write32(addr + 0x24, a2); // requested stack size
+            let flags = if a3 != 0 { THREAD_FLAG_DEFERRED } else { 0 };
+            cpu.bus.write16(addr + 0x20, flags);
+            cpu.bus.write16(addr + 0x22, THREAD_PRIORITY_NORMAL);
+            if let Some(i) = st.find(addr, Kind::Thread) {
+                st.objects[i].aux = a0;
+            }
+            st.last_error = OS_ERR_OK;
+            (addr, true)
+        }
+        s::OS_TERMINATE_THREAD => {
+            if st.is_object(a0, Kind::Thread) {
+                cpu.bus.write32(a0 + 0x0c, a1); // exit code
+                st.last_error = OS_ERR_OK;
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+            }
+            (0, true)
+        }
+        s::OS_SET_THREAD_PRIORITY => {
+            if st.is_object(a0, Kind::Thread) {
+                cpu.bus.write16(a0 + 0x22, a1 & 0xffff);
+                (1, true)
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        }
+        s::OS_GET_THREAD_PRIORITY => {
+            if st.is_object(a0, Kind::Thread) {
+                (cpu.bus.read16(a0 + 0x22) & 0xffff, true)
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        }
+        s::OS_SUSPEND_THREAD => {
+            if st.is_object(a0, Kind::Thread) {
+                let flags = cpu.bus.read16(a0 + 0x20) | 0x08;
+                cpu.bus.write16(a0 + 0x20, flags & 0xffff);
+                (1, true)
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        }
+        s::OS_RESUME_THREAD => {
+            if st.is_object(a0, Kind::Thread) {
+                let flags = cpu.bus.read16(a0 + 0x20) & !0x08;
+                cpu.bus.write16(a0 + 0x20, flags & 0xffff);
+                (1, true)
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        }
+        s::OS_WAKEUP_THREAD => {
+            // Nothing blocks in a serial core, so a wake-up is always "fine".
+            st.last_error = OS_ERR_OK;
+            (1, true)
+        }
+        s::OS_EXIT_THREAD => {
+            // The calling thread cannot be unwound without a scheduler; the
+            // firmware's exit path continues on the current stack.
+            st.last_error = OS_ERR_OK;
+            (0, true)
+        }
+        s::OS_SLEEP => {
+            // Serial HLE: a sleep is "the whole machine was idle for this
+            // long". Advance the virtual clock and return the slept amount.
+            st.slept_ms = st.slept_ms.saturating_add(a0 as u64);
+            (a0, true)
+        }
+
+        // ---- semaphores ---------------------------------------------------
+        s::OS_CREATE_SEMAPHORE => {
+            let addr = match st.object(cpu, Kind::Semaphore, SEMAPHORE_SIZE, SEMAPHORE_MAGIC) {
+                Some(addr) => addr,
+                None => return (0, true),
+            };
+            cpu.bus.write16(addr + 0x08, a0 & 0x7fff);
+            st.last_error = OS_ERR_OK;
+            (addr, true)
+        }
+        s::OS_WAIT_SEMAPHORE => {
+            if !st.is_object(a0, Kind::Semaphore) {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (WAIT_ERROR, true);
+            }
+            let count = cpu.bus.read16(a0 + 0x08) & 0xffff;
+            if count == 0 {
+                // A real wait would block; a serial core reports a timeout so
+                // the firmware keeps making progress instead of deadlocking.
+                (WAIT_TIMEOUT, true)
+            } else {
+                cpu.bus.write16(a0 + 0x08, count - 1);
+                (WAIT_RESOLVED, true)
+            }
+        }
+        s::OS_RELEASE_SEMAPHORE => {
+            if !st.is_object(a0, Kind::Semaphore) {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (0, true);
+            }
+            let count = cpu.bus.read16(a0 + 0x08) & 0xffff;
+            cpu.bus.write16(a0 + 0x08, (count + 1).min(0x7fff));
+            (1, true)
+        }
+        s::OS_CLOSE_SEMAPHORE => {
+            if st.is_object(a0, Kind::Semaphore) {
+                cpu.bus.write32(a0, 0);
+                st.objects.retain(|o| !(o.addr == a0 && o.kind == Kind::Semaphore));
+            }
+            (1, true)
+        }
+
+        // ---- events -------------------------------------------------------
+        s::OS_CREATE_EVENT => {
+            let addr = match st.object(cpu, Kind::Event, EVENT_SIZE, EVENT_MAGIC) {
+                Some(addr) => addr,
+                None => return (0, true),
+            };
+            cpu.bus.write32(addr + 0x04, if a1 != 0 { 1 } else { 0 });
+            cpu.bus.write16(addr + 0x08, if a0 != 0 { 1 } else { 0 });
+            (addr, true)
+        }
+        s::OS_WAIT_EVENT => {
+            if !st.is_object(a0, Kind::Event) {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (WAIT_ERROR, true);
+            }
+            let flag = cpu.bus.read32(a0 + 0x04);
+            if flag == 0 {
+                return (WAIT_TIMEOUT, true);
+            }
+            let latch = cpu.bus.read16(a0 + 0x08);
+            if latch == 0 {
+                cpu.bus.write32(a0 + 0x04, 0); // auto-reset
+            }
+            (WAIT_RESOLVED, true)
+        }
+        s::OS_SET_EVENT => {
+            if !st.is_object(a0, Kind::Event) {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (0, true);
+            }
+            cpu.bus.write32(a0 + 0x04, 1);
+            (1, true)
+        }
+        s::OS_RESET_EVENT => {
+            if !st.is_object(a0, Kind::Event) {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (0, true);
+            }
+            cpu.bus.write32(a0 + 0x04, 0);
+            (1, true)
+        }
+        s::OS_CLOSE_EVENT => {
+            if st.is_object(a0, Kind::Event) {
+                cpu.bus.write32(a0, 0);
+                st.objects.retain(|o| !(o.addr == a0 && o.kind == Kind::Event));
+            }
+            (1, true)
+        }
+
+        // ---- critical sections --------------------------------------------
+        s::OS_INIT_CRITICAL => {
+            let ram_end = cpu.bus.base.wrapping_add(cpu.bus.ram.len() as u32);
+            if a0 == 0 || a0 < cpu.bus.base || a0.wrapping_add(CRITSEC_SIZE) > ram_end {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                return (0, true);
+            }
+            let dispatch = st.dispatch(cpu, Kind::CritSec);
+            cpu.bus.write32(a0, dispatch); // callable: returns 0
+            cpu.bus.write32(a0 + 0x04, CRITSEC_MAGIC);
+            cpu.bus.write32(a0 + 0x08, 0); // entered count
+            cpu.bus.write32(a0 + 0x0c, 0); // owner
+            st.journal(a0, 0, dispatch, "dispatch");
+            st.journal(a0, 0x04, CRITSEC_MAGIC, "magic");
+            st.objects.push(Obj { addr: a0, kind: Kind::CritSec, aux: 0 });
+            (0, true)
+        }
+        s::OS_ENTER_CRITICAL | s::OS_LEAVE_CRITICAL | s::OS_DELETE_CRITICAL => {
+            if number != s::OS_DELETE_CRITICAL && st.is_object(a0, Kind::CritSec) {
+                let depth = cpu.bus.read32(a0 + 0x08);
+                let depth = if number == s::OS_ENTER_CRITICAL {
+                    depth.wrapping_add(1)
+                } else {
+                    depth.saturating_sub(1)
+                };
+                cpu.bus.write32(a0 + 0x08, depth);
+            }
+            (0, true)
+        }
+
+        // ---- error state --------------------------------------------------
+        s::OS_SET_LAST_ERROR => {
+            st.last_error = a0;
+            (0, true)
+        }
+        s::OS_GET_LAST_ERROR => (st.last_error, true),
+
+        // ---- message queues ----------------------------------------------
+        s::OS_CREATE_MSGQUE => {
+            let addr = match st.object(cpu, Kind::MsgQue, MSGQUE_SIZE, MSGQUE_MAGIC) {
+                Some(addr) => addr,
+                None => return (0, true),
+            };
+            let capacity = if a0 == 0 { 8 } else { a0.min(64) };
+            cpu.bus.write32(addr + 0x04, 0);
+            cpu.bus.write32(addr + 0x08, capacity);
+            st.queues.push(Queue { addr, msgs: Vec::new(), capacity });
+            (addr, true)
+        }
+        s::OS_POST_MSGQUE | s::OS_SEND_MSGQUE => {
+            match st.queues.iter_mut().find(|q| q.addr == a0) {
+                Some(q) => {
+                    if q.msgs.len() as u32 >= q.capacity {
+                        return (0, true);
+                    }
+                    q.msgs.push(a1);
+                    let depth = q.msgs.len() as u32;
+                    cpu.bus.write32(a0 + 0x04, depth);
+                    (1, true)
+                }
+                None => {
+                    st.last_error = OS_ERR_INVALID_HANDLE;
+                    (0, true)
+                }
+            }
+        }
+        s::OS_PEEK_MSGQUE => match st.queues.iter().find(|q| q.addr == a0) {
+            Some(q) => (if q.msgs.is_empty() { 0 } else { 1 }, true),
+            None => {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        },
+        s::OS_GET_MSGQUE => {
+            let popped = match st.queues.iter_mut().find(|q| q.addr == a0) {
+                Some(q) => {
+                    let v = if q.msgs.is_empty() { None } else { Some(q.msgs.remove(0)) };
+                    let depth = q.msgs.len() as u32;
+                    cpu.bus.write32(a0 + 0x04, depth);
+                    v
+                }
+                None => {
+                    st.last_error = OS_ERR_INVALID_HANDLE;
+                    return (0, true);
+                }
+            };
+            match popped {
+                Some(v) => {
+                    if a1 != 0 {
+                        cpu.bus.write32(a1, v);
+                    }
+                    (1, true)
+                }
+                None => (0, true),
+            }
+        }
+        s::OS_CLOSE_MSGQUE => {
+            st.queues.retain(|q| q.addr != a0);
+            if st.is_object(a0, Kind::MsgQue) {
+                cpu.bus.write32(a0, 0);
+                st.objects.retain(|o| !(o.addr == a0 && o.kind == Kind::MsgQue));
+            }
+            (1, true)
+        }
+
+        // ---- interrupts ---------------------------------------------------
+        s::INTERRUPT_INITIALIZE => {
+            // InterruptInitialize(irq, arg, handler): remember the handler so
+            // GetVector-style chaining sees a real value.
+            let handler = a2;
+            match st.irq_handlers.iter_mut().find(|(irq, _)| *irq == a0) {
+                Some(entry) => entry.1 = handler,
+                None => st.irq_handlers.push((a0, handler)),
+            }
+            (1, true)
+        }
+        s::INTERRUPT_ENABLE | s::INTERRUPT_DISABLE | s::INTERRUPT_DONE | s::INTERRUPT_SET_MODE => {
+            (1, true)
+        }
+        s::DISABLE_AUTOSYNC | s::ENABLE_AUTOSYNC => (0, true),
+
+        // ---- vectors ------------------------------------------------------
+        s::GETVECT => {
+            if let Some((_, handler)) = st.vectors.iter().find(|(v, _)| *v == a0) {
+                return (*handler, true);
+            }
+            let handler = st.stub(cpu, 0);
+            if handler == 0 {
+                return (0, true);
+            }
+            // Thumb bit already set: the firmware installs this as a default
+            // handler and branches to it with bx/blx, so it returns 0 safely.
+            st.vectors.push((a0, handler));
+            st.journal(0, a0, handler, "getvect");
+            (handler, true)
+        }
+        s::SETVECT => {
+            match st.vectors.iter_mut().find(|(v, _)| *v == a0) {
+                Some(entry) => entry.1 = a1,
+                None => st.vectors.push((a0, a1)),
+            }
+            (0, true)
+        }
+
+        // ---- LCD ----------------------------------------------------------
+        s::GET_LCD_CONTRAST => (st.contrast, true),
+        s::SET_LCD_CONTRAST => {
+            st.contrast = a0;
+            (0, true)
+        }
+        s::LCD_ON => {
+            st.lcd_on = true;
+            (0, true)
+        }
+        s::LCD_OFF => {
+            st.lcd_on = false;
+            (0, true)
+        }
+        s::CHECK_LCD_ON => (if st.lcd_on { 1 } else { 0 }, true),
+
+        // ---- timers -------------------------------------------------------
+        s::SET_TIMER1_HANDLER => {
+            st.timer1_handler = a0;
+            (0, true)
+        }
+        s::GET_TIMER1_HANDLER => (st.timer1_handler, true),
+
+        // ---- heap ---------------------------------------------------------
+        s::LMALLOC | s::ALLOC_BLOCK => {
+            let addr = match st.alloc(cpu, a0) {
+                Some(addr) => addr,
+                None => {
+                    st.last_error = OS_ERR_NO_MEMORY;
+                    return (0, true);
+                }
+            };
+            st.blocks.push((addr, a0.max(8)));
+            st.last_error = OS_ERR_OK;
+            (addr, true)
+        }
+        s::LCALLOC => {
+            let total = a0.saturating_mul(if a1 == 0 { 1 } else { a1 });
+            let addr = match st.alloc(cpu, total) {
+                Some(addr) => addr,
+                None => {
+                    st.last_error = OS_ERR_NO_MEMORY;
+                    return (0, true);
+                }
+            };
+            st.blocks.push((addr, total.max(8)));
+            st.last_error = OS_ERR_OK;
+            (addr, true)
+        }
+        s::LREALLOC => {
+            if a0 == 0 {
+                // realloc(NULL, n) behaves like malloc(n).
+                return invoke(st, cpu, 0, s::LMALLOC);
+            }
+            let old_size = st
+                .blocks
+                .iter()
+                .find(|(addr, _)| *addr == a0)
+                .map(|(_, size)| *size)
+                .unwrap_or(0);
+            let new_size = a1.max(8);
+            if new_size <= old_size {
+                return (a0, true);
+            }
+            let new_addr = match st.alloc(cpu, new_size) {
+                Some(addr) => addr,
+                None => {
+                    st.last_error = OS_ERR_NO_MEMORY;
+                    return (0, true);
+                }
+            };
+            for off in (0..old_size).step_by(4) {
+                let v = cpu.bus.read32(a0 + off);
+                cpu.bus.write32(new_addr + off, v);
+            }
+            st.blocks.retain(|(addr, _)| *addr != a0);
+            st.blocks.push((new_addr, new_size));
+            st.last_error = OS_ERR_OK;
+            (new_addr, true)
+        }
+        s::LFREE => {
+            // The last block can be handed back by rolling the bump pointer;
+            // older blocks simply stay allocated (a bump heap has no free list).
+            if let Some(pos) = st.blocks.iter().position(|(addr, _)| *addr == a0) {
+                let (addr, size) = st.blocks.remove(pos);
+                if addr.wrapping_add((size.max(8) + 7) & !7) == st.bump {
+                    st.bump = addr;
+                }
+            }
+            // `_lfree` returns the pointer it was given (primeu2 does the same).
+            (a0, true)
+        }
+
+        // ---- time ---------------------------------------------------------
+        s::GET_SYS_TIME => {
+            if a0 == 0 {
+                return (0, true);
+            }
+            // Deterministic virtual clock: firmware build date + one ms per
+            // 1000 instructions + everything spent in OSSleep.
+            let ms = st
+                .slept_ms
+                .saturating_add(cpu.instructions / 1000)
+                % 86_400_000;
+            let secs = ms / 1000;
+            let fields: [u32; 8] = [
+                2025,                                    // Year
+                1,                                       // Month
+                5,                                       // DayOfWeek (Friday)
+                31,                                      // Day
+                (12 + (secs / 3600) % 24) as u32,        // Hour (boot at noon)
+                ((secs / 60) % 60) as u32,               // Minute
+                (secs % 60) as u32,                      // Second
+                (ms % 1000) as u32,                      // Milliseconds
+            ];
+            for (i, v) in fields.iter().enumerate() {
+                cpu.bus.write16(a0 + 4 * i as u32, *v & 0xffff);
+            }
+            (a0, true)
+        }
+        s::GET_LANGUAGE_TYPE => (1, true), // English
+
+        // ---- filesystem-adjacent path queries -----------------------------
+        s::GET_CURRENT_PATH_A => {
+            let addr = st.cstr(cpu, 0x119, "A:\\");
+            (addr, true)
+        }
+
+        // ---- boot-path services, found by measurement ----------------------
+        s::WRITE_COM_DEBUG_MSG => {
+            // The shim'ed firmware's debug printf: no console in the HLE, but
+            // keeping the format string makes the boot log inspectable.
+            let msg = read_cstr(cpu, a0, 128);
+            if !msg.is_empty() {
+                if st.debug_log.len() == 8 {
+                    st.debug_log.remove(0);
+                }
+                st.debug_log.push(msg);
+            }
+            (0, true)
+        }
+        s::LOAD_LIBRARY_A => {
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX);
+            // PrimeShim hands out a magic module handle for its own SDKLIB
+            // image and 0 for everything else (system_shim.c).
+            if normalise_path(&path) == "SDKLIB.DLL" {
+                (SDKLIB_MODULE, true)
+            } else {
+                (0, true)
+            }
+        }
+        s::GET_MODULE_FILE_NAME_A => {
+            if a0 == SDKLIB_MODULE {
+                write_cstr(cpu, a1, "A:\\WINDOW\\SYSTEM\\SDKLIB.DLL", a2 as usize);
+            } else if a1 != 0 && a2 != 0 {
+                write_cstr(cpu, a1, "", a2 as usize);
+            }
+            (0, true)
+        }
+        s::FIND_RESOURCE_W => {
+            // `_FindResourceW(module, name, type)` looks up a resource inside a
+            // loaded PE. Our image table carries no bytes, so nothing is found
+            // and the caller must fall back — the same answer PrimeShim gives
+            // (its stub returns 0).
+            (0, true)
+        }
+        s::FREE_LIBRARY => {
+            // Unloading the magic SDKLIB handle always succeeds; the table is
+            // owned by the service layer and stays valid for the whole boot.
+            if a0 == SDKLIB_MODULE || a0 == 0 {
+                st.last_error = OS_ERR_OK;
+                (1, true)
+            } else {
+                st.last_error = OS_ERR_INVALID_HANDLE;
+                (0, true)
+            }
+        }
+        s::GET_APPLICATION_HEAD_INFO_A => {
+            // loader_applet_info_t (0x84 bytes, rom_magic at +0). There is no
+            // applet ROM spec to describe, so report "empty" rather than stale
+            // RAM, and let the caller's error path run.
+            if a1 != 0 {
+                for off in (0..APPLET_INFO_SIZE).step_by(4) {
+                    cpu.bus.write32(a1 + off, 0);
+                }
+            }
+            (0, true)
+        }
+        s::PROGRAM_IS_RUNNING_A => {
+            // A 152-byte process descriptor: +0x58 = "is running", +0x70 = the
+            // stream of the running program's data file (system_shim.c).
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX);
+            if path.is_empty() {
+                return (0, true);
+            }
+            if st.process_desc == 0 {
+                match st.alloc(cpu, PROCESS_DESC_SIZE) {
+                    Some(addr) => st.process_desc = addr,
+                    None => return (0, true),
+                }
+            }
+            cpu.bus.write32(st.process_desc + 0x58, 1);
+            let datfile = st.open_file("A:\\DUMMY.DAT");
+            cpu.bus.write32(st.process_desc + 0x70, datfile);
+            (st.process_desc, true)
+        }
+        s::AFN_SPLIT => {
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX + 1);
+            let drive = arg(cpu, sp, 1);
+            let dirname = arg(cpu, sp, 2);
+            let basename = arg(cpu, sp, 3);
+            let suffix = arg(cpu, sp, 4);
+            (afn_split(cpu, &path, drive, dirname, basename, suffix), true)
+        }
+        s::AFN_MERGE => {
+            let drive = read_cstr(cpu, a1, 8);
+            let dirname = read_cstr(cpu, a2, DOS_DIRNAME_MAX);
+            let basename = read_cstr(cpu, a3, DOS_BASENAME_MAX);
+            let suffix_ptr = arg(cpu, sp, 4);
+            let suffix = read_cstr(cpu, suffix_ptr, DOS_SUFFIX_MAX);
+            (afn_merge(cpu, a0, &drive, &dirname, &basename, &suffix), true)
+        }
+        s::AGETCURDIR => {
+            let n = write_cstr(cpu, a0, "A:\\", a1 as usize);
+            (n as u32, true)
+        }
+        s::OPEN_FILE => {
+            let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX + 1);
+            let handle = st.open_file(&path);
+            if handle == 0 {
+                st.last_error = OS_ERR_FILE_NOT_FOUND;
+            }
+            (handle, true)
+        }
+        s::CLOSE_FILE => match st.open_files.iter().position(|(h, _, _)| *h == a0) {
+            Some(pos) => {
+                st.open_files.remove(pos);
+                (1, true)
+            }
+            None => (0, true),
+        },
+        s::FILESIZE => (st.file_size(a0), true),
+        s::READ_FILE => {
+            // Every entry in the built-in table is empty, so a read is an
+            // immediate EOF. This is where a real byte source would land.
+            (0, true)
+        }
+
+        _ => (0, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generated symbol table (refs/primeshim/tools/interruptmap.txt)
+// ---------------------------------------------------------------------------
+
+/// `NAMES[n - SYS_FIRST]` is the firmware symbol for service `n`.
+static NAMES: [&str; 742] = [
+    // 0x10000
+    "SDKLIB_OSCreateThread", "SDKLIB_OSTerminateThread", "SDKLIB_OSSetThreadPriority",
+    // 0x10003
+    "SDKLIB_OSGetThreadPriority", "SDKLIB_OSSuspendThread", "SDKLIB_OSResumeThread",
+    // 0x10006
+    "SDKLIB_OSWakeUpThread", "SDKLIB_OSExitThread", "SDKLIB_OSSleep",
+    // 0x10009
+    "SDKLIB_OSCreateSemaphore", "SDKLIB_OSWaitForSemaphore", "SDKLIB_OSReleaseSemaphore",
+    // 0x1000c
+    "SDKLIB_OSCloseSemaphore", "SDKLIB_OSCreateEvent", "SDKLIB_OSWaitForEvent",
+    // 0x1000f
+    "SDKLIB_OSSetEvent", "SDKLIB_OSResetEvent", "SDKLIB_OSCloseEvent",
+    // 0x10012
+    "SDKLIB_OSInitCriticalSection", "SDKLIB_OSEnterCriticalSection", "SDKLIB_OSLeaveCriticalSection",
+    // 0x10015
+    "SDKLIB_OSDeleteCriticalSection", "SDKLIB_OSSetLastError", "SDKLIB_OSGetLastError",
+    // 0x10018
+    "SDKLIB_OSCreateMsgQue", "SDKLIB_OSPostMsgQue", "SDKLIB_OSSendMsgQue",
+    // 0x1001b
+    "SDKLIB_OSPeekMsgQue", "SDKLIB_OSGetMsgQue", "SDKLIB_OSCloseMsgQue",
+    // 0x1001e
+    "SDKLIB_InterruptInitialize", "SDKLIB_InterruptEnable", "SDKLIB_InterruptDisable",
+    // 0x10021
+    "SDKLIB_InterruptDone", "SDKLIB_InterruptSetMode", "SDKLIB_DisableAutoSync",
+    // 0x10024
+    "SDKLIB_EnableAutoSync", "SDKLIB_getvect", "SDKLIB_setvect",
+    // 0x10027
+    "SDKLIB_GetLCDContrast", "SDKLIB_SetLCDContrast", "SDKLIB_LCDOn",
+    // 0x1002a
+    "SDKLIB_LCDOff", "SDKLIB_CheckLCDOn", "SDKLIB_Buzzer",
+    // 0x1002d
+    "SDKLIB_KeyBeep", "SDKLIB_SetTimer1IntHandler", "SDKLIB_SetAutoPowerOff",
+    // 0x10030
+    "SDKLIB_GetTimer1IntHandler", "SDKLIB_RemapMemory", "SDKLIB_SysPowerOff",
+    // 0x10033
+    "SDKLIB_SetSysKeyState", "SDKLIB_GetSysKeyState", "SDKLIB_GetBatteryType",
+    // 0x10036
+    "SDKLIB_BatteryLowCheck", "SDKLIB_lmalloc", "SDKLIB_lcalloc",
+    // 0x10039
+    "SDKLIB_lrealloc", "SDKLIB__lfree", "SDKLIB_GetPenEvent",
+    // 0x1003c
+    "SDKLIB_CheckPenEvent", "SDKLIB_ClearPenEvent", "SDKLIB_PutSystemEvent",
+    // 0x1003f
+    "SDKLIB_GetEvent", "SDKLIB_GetPendEvent", "SDKLIB_SetEventType",
+    // 0x10042
+    "SDKLIB_GetEventType", "SDKLIB_PutEvent", "SDKLIB_PutEventExt",
+    // 0x10045
+    "SDKLIB_GetLastEvent", "SDKLIB_TestPendEvent", "SDKLIB_ClearPendEvent",
+    // 0x10048
+    "SDKLIB_ClearPenState", "SDKLIB_ClearEvent", "SDKLIB_ClearAllEvents",
+    // 0x1004b
+    "SDKLIB_TestKeyEvent", "SDKLIB_SetSystemVariable", "SDKLIB_GetCharWidth",
+    // 0x1004e
+    "SDKLIB_GetFontHeight", "SDKLIB_GetFontType", "SDKLIB_GetStringLength",
+    // 0x10051
+    "SDKLIB_SetFontType", "SDKLIB_WriteAlignString", "SDKLIB_WriteChar",
+    // 0x10054
+    "SDKLIB_WriteString", "SDKLIB_WriteStringInWindow", "SDKLIB_WriteStringInWindowEx",
+    // 0x10057
+    "SDKLIB_Printf", "SDKLIB_PrintfXY", "SDKLIB_ShowGraphic",
+    // 0x1005a
+    "SDKLIB_SizeofGraphic", "SDKLIB_InitGraphic", "SDKLIB_CreateIcon",
+    // 0x1005d
+    "SDKLIB_SetCursorSize", "SDKLIB_GetCursorSize", "SDKLIB_SetCursorPosition",
+    // 0x10060
+    "SDKLIB_GetCursorPosition", "SDKLIB_SetCursorType", "SDKLIB_GetCursorType",
+    // 0x10063
+    "SDKLIB_CursorLock", "SDKLIB_CursorUnlock", "SDKLIB_SetTransparentColor",
+    // 0x10066
+    "SDKLIB_GetTransparentColor", "SDKLIB_rgbSetBkColor", "SDKLIB_rgbSetColor",
+    // 0x10069
+    "SDKLIB_rgbGetBkColor", "SDKLIB_rgbGetColor", "SDKLIB_SetPenStyle",
+    // 0x1006c
+    "SDKLIB_GetPenStyle", "SDKLIB_GetPenSize", "SDKLIB_SetPenSize",
+    // 0x1006f
+    "SDKLIB_GetPixel", "SDKLIB_SetPixel", "SDKLIB_GetImage",
+    // 0x10072
+    "SDKLIB_PutImage", "SDKLIB_SetDrawArea", "SDKLIB_GetDrawArea",
+    // 0x10075
+    "SDKLIB_DrawLine", "SDKLIB_DrawRect", "SDKLIB_FillRect",
+    // 0x10078
+    "SDKLIB_DrawRoundRect", "SDKLIB_DrawCircle", "SDKLIB_FillCircle",
+    // 0x1007b
+    "SDKLIB_DrawEllipse", "SDKLIB_FillEllipse", "SDKLIB_InverseSetArea",
+    // 0x1007e
+    "SDKLIB_ClearScreen", "SDKLIB_ClearSetArea", "SDKLIB_ScrollDown",
+    // 0x10081
+    "SDKLIB_ScrollLeft", "SDKLIB_ScrollRight", "SDKLIB_ScrollUp",
+    // 0x10084
+    "SDKLIB_GetRealLCD", "SDKLIB_SetToRealLCD", "SDKLIB_SetToVirtualLCD",
+    // 0x10087
+    "SDKLIB_CreateVirtualLCD", "SDKLIB_DeleteVirtualLCD", "SDKLIB__BitBlt",
+    // 0x1008a
+    "SDKLIB___fillrect", "SDKLIB_SetActiveLCD", "SDKLIB_SetRealLCD",
+    // 0x1008d
+    "SDKLIB_GetActiveLCD", "SDKLIB_CreateCompatibleLCD", "SDKLIB_CreateCompatibleImage",
+    // 0x10090
+    "SDKLIB_DeleteLCD", "SDKLIB_SelectLCDObject", "SDKLIB_DeleteLCDObject",
+    // 0x10093
+    "SDKLIB_SetDCObject", "SDKLIB_GetWindowSize", "SDKLIB_GetImageSize",
+    // 0x10096
+    "SDKLIB_GetImageSizeExt", "SDKLIB_ImageData", "SDKLIB_SizeofImage",
+    // 0x10099
+    "SDKLIB_FreeImage", "SDKLIB_Delay", "SDKLIB_PenDelay",
+    // 0x1009c
+    "SDKLIB_GetPenSilenceArea", "SDKLIB_SetPenSilenceArea", "SDKLIB_WarningBeep",
+    // 0x1009f
+    "SDKLIB_LockSystem", "SDKLIB_UnlockSystem", "SDKLIB_CopyToClipBoard",
+    // 0x100a2
+    "SDKLIB_CopyFromClipBoard", "SDKLIB_ClearClipBoard", "SDKLIB_GetClipBoardTextLength",
+    // 0x100a5
+    "SDKLIB_GetSysTime", "SDKLIB_SetSysTime", "SDKLIB_PopupWaitingMsg",
+    // 0x100a8
+    "SDKLIB_CloseWaitingMsg", "SDKLIB_GetLanguageType", "SDKLIB_SetLanguageType",
+    // 0x100ab
+    "SDKLIB_SetChineseFont", "SDKLIB_GetChineseFont", "SDKLIB_SetShiftState",
+    // 0x100ae
+    "SDKLIB_SetCapsState", "SDKLIB_GetShiftState", "SDKLIB_GetCapsState",
+    // 0x100b1
+    "SDKLIB_Tradional2Simple", "SDKLIB_Simple2Tradional", "SDKLIB_SetEPTSLastChar",
+    // 0x100b4
+    "SDKLIB_PlayAllVoice", "SDKLIB_StopAllVoice", "SDKLIB_PauseAllVoice",
+    // 0x100b7
+    "SDKLIB_ContinueAllVoice", "SDKLIB_GetAllVoiceState", "SDKLIB_RecordVoiceEx",
+    // 0x100ba
+    "SDKLIB_PlaybackVoiceEx", "SDKLIB_SetAudioHandler", "SDKLIB_ConvCharToUnicode",
+    // 0x100bd
+    "SDKLIB_ConvStrToUnicode", "SDKLIB_CompSecretkey", "SDKLIB_ClearSecretkey",
+    // 0x100c0
+    "SDKLIB_SetUserFontHandle", "SDKLIB_GetMasterIDInfo", "SDKLIB_ReadFollowMe",
+    // 0x100c3
+    "SDKLIB_GetPrivateState", "SDKLIB_SetPrivateState", "SDKLIB__afnsplit",
+    // 0x100c6
+    "SDKLIB__afnmerge", "SDKLIB__afcreate", "SDKLIB__afcreateSz",
+    // 0x100c9
+    "SDKLIB__afopen", "SDKLIB__fclose", "SDKLIB__filesize",
+    // 0x100cc
+    "SDKLIB___fflush", "SDKLIB__fflushall", "SDKLIB__rewind",
+    // 0x100cf
+    "SDKLIB___fseek", "SDKLIB__ftell", "SDKLIB__feof",
+    // 0x100d2
+    "SDKLIB__fgetc", "SDKLIB__fgets", "SDKLIB__fread",
+    // 0x100d5
+    "SDKLIB__fputc", "SDKLIB__fputs", "SDKLIB__fwrite",
+    // 0x100d8
+    "SDKLIB__afindfirst", "SDKLIB__afindnext", "SDKLIB__findclose",
+    // 0x100db
+    "SDKLIB__afgetattr", "SDKLIB__afsetattr", "SDKLIB__aremove",
+    // 0x100de
+    "SDKLIB__arename", "SDKLIB__afcopy", "SDKLIB__amkdir",
+    // 0x100e1
+    "SDKLIB__armdir", "SDKLIB__achdir", "SDKLIB__agetcurdir",
+    // 0x100e4
+    "SDKLIB__isformateddisk", "SDKLIB__getfattype", "SDKLIB__setdisk",
+    // 0x100e7
+    "SDKLIB__getdisk", "SDKLIB__getdiskchar", "SDKLIB__setdiskchar",
+    // 0x100ea
+    "SDKLIB__getdisknum", "SDKLIB_FSGetDiskRoomState", "SDKLIB__OpenFile",
+    // 0x100ed
+    "SDKLIB__OpenFileEx", "SDKLIB__OpenFileW", "SDKLIB__CloseFile",
+    // 0x100f0
+    "SDKLIB__ReadFile", "SDKLIB__FseekFile", "SDKLIB__FileSize",
+    // 0x100f3
+    "SDKLIB__OpenSubFile", "SDKLIB__TellFile", "SDKLIB_DBSave",
+    // 0x100f6
+    "SDKLIB_DBSaveAll", "SDKLIB_DBOpenUserFile", "SDKLIB_DBCreate",
+    // 0x100f9
+    "SDKLIB_DBCreateSZ", "SDKLIB_DBOpen", "SDKLIB_DBClose",
+    // 0x100fc
+    "SDKLIB_DBRemove", "SDKLIB_DBEmpty", "SDKLIB_DBOptimize",
+    // 0x100ff
+    "SDKLIB_DBRepair", "SDKLIB_DBGetNewRecordPID", "SDKLIB_DBGetNewRecordID",
+    // 0x10102
+    "SDKLIB_DBCreateNewRecord", "SDKLIB_DBInsertRecord", "SDKLIB_DBModifyRecord",
+    // 0x10105
+    "SDKLIB_DBRemoveRecord", "SDKLIB_DBReadRecord", "SDKLIB_DBGetRecordTime",
+    // 0x10108
+    "SDKLIB_DBGetRecordDate", "SDKLIB_DBGetRecordPid", "SDKLIB_DBGetCurRecordCount",
+    // 0x1010b
+    "SDKLIB_DBOverLoadSortFunc", "SDKLIB_DBGetRecPidState", "SDKLIB_DBGetDBState",
+    // 0x1010e
+    "SDKLIB__GetSystemDirectory", "SDKLIB__GetTempPath", "SDKLIB__GetPrivateProfileInt",
+    // 0x10111
+    "SDKLIB__GetPrivateProfileString", "SDKLIB__WritePrivateProfileString", "SDKLIB_GetTadCityNo",
+    // 0x10114
+    "SDKLIB_RunApplicationA", "SDKLIB_GetApplicationNameA", "SDKLIB_LoadProgramA",
+    // 0x10117
+    "SDKLIB_FreeProgram", "SDKLIB_ExecuteProgram", "SDKLIB_GetCurrentPathA",
+    // 0x1011a
+    "SDKLIB_ProgramIsRunningA", "SDKLIB_FindApplications", "SDKLIB_FreeFindApplications",
+    // 0x1011d
+    "SDKLIB_GetApplicationInfo", "SDKLIB_CreateAppView", "SDKLIB_TextPicker",
+    // 0x10120
+    "SDKLIB_GetMonDays", "SDKLIB_GetWeekDay", "SDKLIB_ConvSolarToLunar",
+    // 0x10123
+    "SDKLIB_ConvLunarToSolar", "SDKLIB_GetLeapMonth", "SDKLIB_CreateEdit",
+    // 0x10126
+    "SDKLIB_EDInitEdit", "SDKLIB_EDDraw", "SDKLIB_EDDrawText",
+    // 0x10129
+    "SDKLIB_EDHandleEvent", "SDKLIB_InsertTextField", "SDKLIB_ReplaceEditBuffer",
+    // 0x1012c
+    "SDKLIB_SetEditCmdFunc", "SDKLIB_GetEditCmdFunc", "SDKLIB_SetEditFunctionMenuState",
+    // 0x1012f
+    "SDKLIB_DatePicker", "SDKLIB_CreateBoolDateField", "SDKLIB_CreateBoolMenuField",
+    // 0x10132
+    "SDKLIB_CreateBoolField", "SDKLIB_CreateBoolTextField", "SDKLIB_CreateTimeField",
+    // 0x10135
+    "SDKLIB_CreateDateField", "SDKLIB_CreateDoubleTimeField", "SDKLIB_CreateNumericField",
+    // 0x10138
+    "SDKLIB_PDATEFIELD_draw", "SDKLIB_PDATEFIELD_handleEvent", "SDKLIB_PDATEFIELD_setState",
+    // 0x1013b
+    "SDKLIB_PNUMERICFIELD_handleEvent", "SDKLIB_PBOOLFIELD_draw", "SDKLIB_MessageBox",
+    // 0x1013e
+    "SDKLIB_CreateMessageBox", "SDKLIB_NumericPicker", "SDKLIB_SetNumPkValidHandle",
+    // 0x10141
+    "SDKLIB_CreateDetailView", "SDKLIB_PDETAILVIEW_draw", "SDKLIB_NumericToStr",
+    // 0x10144
+    "SDKLIB_StrToNumeric", "SDKLIB_AllocBlock", "SDKLIB_FreeBlock",
+    // 0x10147
+    "SDKLIB_RelatedKeyButton", "SDKLIB_RelatedKeyButtonEx", "SDKLIB_UnRelatedKeyButton",
+    // 0x1014a
+    "SDKLIB_CreateButton", "SDKLIB_ChangeButton", "SDKLIB_InsertButton",
+    // 0x1014d
+    "SDKLIB_CreateStatic", "SDKLIB_PBUTTON_draw", "SDKLIB_InsertImageClip",
+    // 0x10150
+    "SDKLIB_CreatePageArrow", "SDKLIB_InsertPgUpDn", "SDKLIB_CreateHorPageArrow",
+    // 0x10153
+    "SDKLIB_CreateControlMenu", "SDKLIB_CreateMenuField", "SDKLIB_CreateNumberSet",
+    // 0x10156
+    "SDKLIB_CreateStackedList", "SDKLIB_CreateSlider", "SDKLIB_CreateProgress",
+    // 0x10159
+    "SDKLIB_CreateRadioButton", "SDKLIB_PPROGRESSetPos", "SDKLIB_PPROGRESSetRange",
+    // 0x1015c
+    "SDKLIB_PSLIDER_SetPos", "SDKLIB_PSLIDER_SetRange", "SDKLIB_PSLIDER_handleEvent",
+    // 0x1015f
+    "SDKLIB_IsRadioButtonCheck", "SDKLIB_CheckDeskRadioButton", "SDKLIB_PNUMBERSET_handleEvent",
+    // 0x10162
+    "SDKLIB_PMENUFIELD_draw", "SDKLIB_PMENUFIELD_handleEvent", "SDKLIB_PCONTROLMENU_draw",
+    // 0x10165
+    "SDKLIB_PCONTROLMENU_handleEvent", "SDKLIB_PVIEW_draw", "SDKLIB_PVIEW_EraseBackGround",
+    // 0x10168
+    "SDKLIB_PVIEW_handleEvent", "SDKLIB_PVIEW_setState", "SDKLIB_PGROUP_draw",
+    // 0x1016b
+    "SDKLIB_PGROUP_handleEvent", "SDKLIB_PGROUP_insert", "SDKLIB_PGROUP_redraw",
+    // 0x1016e
+    "SDKLIB_PGROUP_setCurrent", "SDKLIB_PGROUP_setState", "SDKLIB_PGROUP_execute",
+    // 0x10171
+    "SDKLIB_PGROUP_preView", "SDKLIB_CreateDeskBox", "SDKLIB_PDESKBOX_draw",
+    // 0x10174
+    "SDKLIB_PDESKBOX_drawTitle", "SDKLIB_PDESKBOX_handleEvent", "SDKLIB_PDESKBOX_redraw",
+    // 0x10177
+    "SDKLIB_Destroy", "SDKLIB_DeskBox_construct", "SDKLIB_DrawDeskBoxBound",
+    // 0x1017a
+    "SDKLIB_ChangeCommandMenu", "SDKLIB_SetDeskBoxReturn", "SDKLIB_ExecView",
+    // 0x1017d
+    "SDKLIB_SetExitWordVal", "SDKLIB_GetExitWordVal", "SDKLIB_SetCurModeWord",
+    // 0x10180
+    "SDKLIB_GetCurModeWord", "SDKLIB_InsertTitleBarButton", "SDKLIB_Delete",
+    // 0x10183
+    "SDKLIB_DisableCommand", "SDKLIB_EnableCommand", "SDKLIB_InverseSetAreaArc",
+    // 0x10186
+    "SDKLIB_InverseSetAreaColor", "SDKLIB_InverseSetAreaArcColor", "SDKLIB_SendMessage",
+    // 0x10189
+    "SDKLIB_SendMessageExt", "SDKLIB_GetPreView", "SDKLIB_SetFocuseItem",
+    // 0x1018c
+    "SDKLIB_SetTabOrder", "SDKLIB_GetDeskEntry", "SDKLIB_GetDeskItem",
+    // 0x1018f
+    "SDKLIB_QueryByCommand", "SDKLIB_GetMaxScrX", "SDKLIB_GetMaxScrY",
+    // 0x10192
+    "SDKLIB_GetDeskClientRect", "SDKLIB_InvalidateRect", "SDKLIB_InsertSplitViewFrame",
+    // 0x10195
+    "SDKLIB_CreateSplitView", "SDKLIB_InsertSplitView", "SDKLIB_PSPLITVIEW_draw",
+    // 0x10198
+    "SDKLIB_PSPLITVIEW_handleEvent", "SDKLIB_PSPLITVIEW_setState", "SDKLIB_InsertMultiPage",
+    // 0x1019b
+    "SDKLIB_PPAGE_draw", "SDKLIB_PPAGE_handleEvent", "SDKLIB_PMPAGE_insertPage",
+    // 0x1019e
+    "SDKLIB_PMPAGE_handleEvent", "SDKLIB_ConverNumToStr", "SDKLIB_ConverTimeToStr",
+    // 0x101a1
+    "SDKLIB_DateToString", "SDKLIB_TimeToString", "SDKLIB_ZfxGetWeekDay",
+    // 0x101a4
+    "SDKLIB_WriteNumber", "SDKLIB_ConverDateToStr", "SDKLIB_PopUpList",
+    // 0x101a7
+    "SDKLIB_PressAtRange", "SDKLIB_PressAtButton", "SDKLIB_PressAtButtonInv",
+    // 0x101aa
+    "SDKLIB_PressAtButtonIconAddr", "SDKLIB_PressAtButtonIcon", "SDKLIB_IsSystemItemID",
+    // 0x101ad
+    "SDKLIB_WaitingMessageBox", "SDKLIB_CreateCalendar", "SDKLIB_PCALENDAR_draw",
+    // 0x101b0
+    "SDKLIB_PCALENDAR_handleEvent", "SDKLIB_CreateScrollBar", "SDKLIB_InsertScrollBar",
+    // 0x101b3
+    "SDKLIB_InsertScrollBarPosition", "SDKLIB_PSCROLLBAR_draw", "SDKLIB_PSCROLLBAR_redraw",
+    // 0x101b6
+    "SDKLIB_PSCROLLBAR_handleEvent", "SDKLIB_ChangeScrollBarValue", "SDKLIB_ChangeScrollBarStep",
+    // 0x101b9
+    "SDKLIB_SetScrollBarValue", "SDKLIB_SetScrollBarStep", "SDKLIB_CreateLister",
+    // 0x101bc
+    "SDKLIB_PLISTER_draw", "SDKLIB_PLISTER_handleEvent", "SDKLIB_PLISTER_writeItem",
+    // 0x101bf
+    "SDKLIB_PLISTER_penDownAct", "SDKLIB_PLISTER_changeFocuseAct", "SDKLIB_ChangeListRowHeight",
+    // 0x101c2
+    "SDKLIB_ChangeListItemSum", "SDKLIB_CreateLongLister", "SDKLIB_PLONGLISTER_draw",
+    // 0x101c5
+    "SDKLIB_PLONGLISTER_handleEvent", "SDKLIB_PLONGLISTER_changeFocuseAct", "SDKLIB_PLONGLISTER_writeItem",
+    // 0x101c8
+    "SDKLIB_PLONGLISTER_penDownAct", "SDKLIB_ChangeLongListItemSum", "SDKLIB_ChangeLongListRowHeight",
+    // 0x101cb
+    "SDKLIB_SetSysColorConfig", "SDKLIB_GetSysColorConfig", "SDKLIB_GetSysColor",
+    // 0x101ce
+    "SDKLIB_SetSysColor", "SDKLIB_SetDefaultSysIconCfg", "SDKLIB_DrawGradientRect",
+    // 0x101d1
+    "SDKLIB_TimePicker", "SDKLIB__GetOpenFileName", "SDKLIB__GetSaveFileName",
+    // 0x101d4
+    "SDKLIB__GetNextFileName", "SDKLIB_InsertFileFilter", "SDKLIB_PFILEFILTER_draw",
+    // 0x101d7
+    "SDKLIB_PFILEFILTER_handleEvent", "SDKLIB_PFILEFILTER_chgColumnText", "SDKLIB_PFILEFILTER_setPathInfo",
+    // 0x101da
+    "SDKLIB_PFILEFILTER_getFillMode", "SDKLIB_PFILEFILTER_setFillMode", "SDKLIB_PFILEFILTER_getItemName",
+    // 0x101dd
+    "SDKLIB_PFILEFILTER_writeColumn0", "SDKLIB_GetFileExecuteFunction", "SDKLIB__EditFileName",
+    // 0x101e0
+    "SDKLIB_IME_GetHandActiveState", "SDKLIB_IME_GetCtrlSize", "SDKLIB_IME_ActiveCtrl",
+    // 0x101e3
+    "SDKLIB_IME_IsActiveInputer", "SDKLIB_IME_SetDefault", "SDKLIB_IME_GetLXResult",
+    // 0x101e6
+    "SDKLIB_IME_SetHandFilter", "SDKLIB_IME_GetHandFilter", "SDKLIB_IME_IsFuncKey",
+    // 0x101e9
+    "SDKLIB_IME_SearchKeyMap", "SDKLIB_IME_IsSelectKey", "SDKLIB_IME_SaveUserInfo",
+    // 0x101ec
+    "SDKLIB_IME_ReadUserInfo", "SDKLIB_IME_IsEmptyFont", "SDKLIB_IME_SetHandWrtConfig",
+    // 0x101ef
+    "SDKLIB_IME_SetHandWrtStudyFlag", "SDKLIB_IME_SetRecognizeFlag", "SDKLIB_IME_GetCtrl",
+    // 0x101f2
+    "SDKLIB_IME_GetCtrlState", "SDKLIB_IME_GetViewInfo", "SDKLIB_SCcorrection",
+    // 0x101f5
+    "SDKLIB_SCwildcard", "SDKLIB_SCverify", "SDKLIB_InitialSpelling",
+    // 0x101f8
+    "SDKLIB_SCopenDatabase", "SDKLIB_SCcloseDatabase", "SDKLIB_SCGetMaxWordLen",
+    // 0x101fb
+    "SDKLIB_GetTotalItem", "SDKLIB_GetMaxBlockSize", "SDKLIB_GetKeyWord",
+    // 0x101fe
+    "SDKLIB_GetAllContent", "SDKLIB_GetSaveAddress", "SDKLIB_GetAlpExit",
+    // 0x10201
+    "SDKLIB_SetAlpExit", "SDKLIB_SetDictFont", "SDKLIB_GetDictFont",
+    // 0x10204
+    "SDKLIB_UniversalCrossSearch", "SDKLIB_UniversalDictList", "SDKLIB_UniversalDictListForAll",
+    // 0x10207
+    "SDKLIB_UniversalCardList", "SDKLIB_SearchEveryWay", "SDKLIB_GetAddDictPosInList",
+    // 0x1020a
+    "SDKLIB_GetCurrentCardDictNum", "SDKLIB_SearchCurrentCardDictInfo", "SDKLIB_ReleaseCardDictInfo",
+    // 0x1020d
+    "SDKLIB_PRICHVIEW_SetBufferAttrib", "SDKLIB_PRICHVIEW_SpeechForRich", "SDKLIB_IsDictOuYu",
+    // 0x10210
+    "SDKLIB_CreateRichView", "SDKLIB_AddScrollBarToRichview", "SDKLIB_ChangeScrollBarToRichview",
+    // 0x10213
+    "SDKLIB_ChangeScrollBarPos", "SDKLIB_SetDisplayMode", "SDKLIB_SetShowSearchLayer",
+    // 0x10216
+    "SDKLIB_SetWindowState", "SDKLIB_GetWindowState", "SDKLIB_GetBaseLine",
+    // 0x10219
+    "SDKLIB_SetBaseLine", "SDKLIB_BackupWindowState", "SDKLIB_RestoreWindowState",
+    // 0x1021c
+    "SDKLIB_PRICHVIEW_draw", "SDKLIB_PRICHVIEW_handleEvent", "SDKLIB_GetMarkString",
+    // 0x1021f
+    "SDKLIB_GetRichWindowState", "SDKLIB_SetShowMode", "SDKLIB_PRICHVIEW_ShowSearchLayer",
+    // 0x10222
+    "SDKLIB_PRICHVIEW_SetStateForUser", "SDKLIB_PRICHVIEW_WriteString", "SDKLIB_RichViewSetColor",
+    // 0x10225
+    "SDKLIB_SetTotalLine", "SDKLIB_ShowRichContentOnly", "SDKLIB_PRICHVIEW_SetCttsType",
+    // 0x10228
+    "SDKLIB_SetDefLineEditorInfo", "SDKLIB_LineEditor", "SDKLIB_LineEditor_handleEvent",
+    // 0x1022b
+    "SDKLIB_DictEditor_handleEvent", "SDKLIB_LEModuleForUser", "SDKLIB_LineEditor_ModuleForUser",
+    // 0x1022e
+    "SDKLIB_LEDictWiseSearch", "SDKLIB_IsWildCard", "SDKLIB_LEditor_draw",
+    // 0x10231
+    "SDKLIB_LINEEDITOR_changeFocuseAct", "SDKLIB_LEDSK_handleEvent", "SDKLIB_LineEditorCompareStr",
+    // 0x10234
+    "SDKLIB_LineEditorWiseSearch", "SDKLIB_SearchDict", "SDKLIB_GetSearchDictShortName",
+    // 0x10237
+    "SDKLIB_GetCurrentMainDictNum", "SDKLIB_PRICHVIEW_OKSpeechForRich", "SDKLIB_GetIndexHcaOffset",
+    // 0x1023a
+    "SDKLIB_GetIndexIconOffset", "SDKLIB_GetAppIndexIconOffset", "SDKLIB_LoadHCAToGraphicByIdx",
+    // 0x1023d
+    "SDKLIB_LoadHCAToGraphicHeadByIdx", "SDKLIB_GetIndexHCAHeight", "SDKLIB_GetIndexHCAWidth",
+    // 0x10240
+    "SDKLIB_ShowHCAByOffset", "SDKLIB_SetHCATransparentMode", "SDKLIB_ReleaseHcaCache",
+    // 0x10243
+    "SDKLIB_ResetCache", "SDKLIB_SetLibDataindexOffset", "SDKLIB_GetLibAddrFromID",
+    // 0x10246
+    "SDKLIB_ShowBookProFromFile", "SDKLIB_RunBook", "SDKLIB_ShowBook",
+    // 0x10249
+    "SDKLIB_ShowBookPreview", "SDKLIB_ShowBookEx", "SDKLIB_USBMassStorageRun",
+    // 0x1024c
+    "SDKLIB_SetPassThroughCallBack", "SDKLIB_ctts_predict", "SDKLIB_ctts_nounce",
+    // 0x1024f
+    "SDKLIB_SetAllVoiceState", "SDKLIB_OpenPCMCodec", "SDKLIB_ClosePCMCodec",
+    // 0x10252
+    "SDKLIB_AudioPlayBackPause", "SDKLIB_AudioPlayBackContinue", "SDKLIB_PlayWaveData",
+    // 0x10255
+    "SDKLIB_StopWaveDataPlay", "SDKLIB_PauseWaveDataPlay", "SDKLIB_ContinueWaveDataPlay",
+    // 0x10258
+    "SDKLIB_RecordAdpcmEx", "SDKLIB_StopADPCMRecord", "SDKLIB_IsWaveDataPlayStopped",
+    // 0x1025b
+    "SDKLIB_PlayMP3Data", "SDKLIB_StopMP3DataPlay", "SDKLIB_PausePlayMP3Data",
+    // 0x1025e
+    "SDKLIB_ContinuePlayMP3Data", "SDKLIB_InitBestlkHandle", "SDKLIB_SetBestlkVoiceHandle",
+    // 0x10261
+    "SDKLIB_IME_RegistInputer", "SDKLIB_SetLanguageAttr", "SDKLIB_SetDialectAttr",
+    // 0x10264
+    "SDKLIB_SetLineEditorAttr", "SDKLIB_SetBookLibDataHFile", "SDKLIB_SetBookVocLibDataHFile",
+    // 0x10267
+    "SDKLIB_IME_SetGlobalVar", "SDKLIB_IME_Functions", "SDKLIB_LE_SupportMultiLangFunc",
+    // 0x1026a
+    "SDKLIB_ShowBookFromHANDLE", "SDKLIB__wfnsplit", "SDKLIB__wfnmerge",
+    // 0x1026d
+    "SDKLIB__wfcreate", "SDKLIB__wfcreateSz", "SDKLIB___wfopen",
+    // 0x10270
+    "SDKLIB__wfindfirst", "SDKLIB__wfindnext", "SDKLIB__wfgetattr",
+    // 0x10273
+    "SDKLIB__wfsetattr", "SDKLIB___wremove", "SDKLIB__wrename",
+    // 0x10276
+    "SDKLIB__wfcopy", "SDKLIB__wmkdir", "SDKLIB__wrmdir",
+    // 0x10279
+    "SDKLIB__wchdir", "SDKLIB__wgetcurdir", "SDKLIB__afsettime",
+    // 0x1027c
+    "SDKLIB__wfsettime", "SDKLIB__afullpath", "SDKLIB__wfullpath",
+    // 0x1027f
+    "SDKLIB_RunApplicationW", "SDKLIB_GetApplicationNameW", "SDKLIB_LoadProgramW",
+    // 0x10282
+    "SDKLIB_GetCurrentPathW", "SDKLIB_ProgramIsRunningW", "SDKLIB_LoadHFileProgramW",
+    // 0x10285
+    "SDKLIB_LoadHFileProgramA", "SDKLIB__LoadLibraryA", "SDKLIB__GetModuleFileNameA",
+    // 0x10288
+    "SDKLIB__GetModuleHandleA", "SDKLIB_GetApplicationProcA", "SDKLIB_StayResidentProgramA",
+    // 0x1028b
+    "SDKLIB_UnStayResidentProgramA", "SDKLIB_CheckProgramIsStayResident", "SDKLIB__FindResourceA",
+    // 0x1028e
+    "SDKLIB__FindResourceExA", "SDKLIB__LoadLibraryW", "SDKLIB__GetModuleFileNameW",
+    // 0x10291
+    "SDKLIB__GetModuleHandleW", "SDKLIB_GetApplicationProcW", "SDKLIB__FindResourceW",
+    // 0x10294
+    "SDKLIB__FindResourceExW", "SDKLIB_StayResidentProgramW", "SDKLIB_UnStayResidentProgramW",
+    // 0x10297
+    "SDKLIB__FreeLibrary", "SDKLIB__GetProcAddress", "SDKLIB__SizeofResource",
+    // 0x1029a
+    "SDKLIB__OpenResourceItemFile", "SDKLIB__CloseResourceItemFile", "SDKLIB_GetCardSN",
+    // 0x1029d
+    "SDKLIB_GetCardSize", "SDKLIB_GetThaiWord", "SDKLIB_LoadThaiGrammarLib",
+    // 0x102a0
+    "SDKLIB_FreeThaiGrammarLib", "SDKLIB_WriteComDebugMsg", "SDKLIB_CreateIconButton",
+    // 0x102a3
+    "SDKLIB_LoadImageFile", "SDKLIB_GetResourceCfg", "SDKLIB_GetSystemDefaultLangID",
+    // 0x102a6
+    "SDKLIB_SetSystemDefaultLangID", "SDKLIB_CreateFile", "SDKLIB_DeleteFile",
+    // 0x102a9
+    "SDKLIB_ReadFile", "SDKLIB_WriteFile", "SDKLIB_SetFilePointer",
+    // 0x102ac
+    "SDKLIB_DeviceIoControl", "SDKLIB_CloseHandle", "SDKLIB_DictLastWord",
+    // 0x102af
+    "SDKLIB_GetTransBuffer", "SDKLIB_DictIsYuanYinPhonetic", "SDKLIB_InsertButtonTeam",
+    // 0x102b2
+    "SDKLIB_CreateSearchInfo", "SDKLIB_FreeSearchInfo", "SDKLIB_DefProcessContent",
+    // 0x102b5
+    "SDKLIB_DefInsertPic", "SDKLIB_DefGetWholeWord", "SDKLIB_DefAddALine",
+    // 0x102b8
+    "SDKLIB_PRICHVIEW_GetFlagLength", "SDKLIB_PRICHVIEW_FilterMark", "SDKLIB_AddNewWord",
+    // 0x102bb
+    "SDKLIB_GetMaxSearchLayer", "SDKLIB_FormatMessage", "SDKLIB_SetFont",
+    // 0x102be
+    "SDKLIB_GetFont", "SDKLIB_GetFontWidth", "SDKLIB_GetStringLengthEx",
+    // 0x102c1
+    "SDKLIB_SetFontStyle", "SDKLIB_RegisterUserFont", "SDKLIB_UnRegisterUserFont",
+    // 0x102c4
+    "SDKLIB_SetCurrentVideoDevice", "SDKLIB_SetSupportDoubleLCD", "SDKLIB__GetDriverType",
+    // 0x102c7
+    "SDKLIB_EditControlFunc", "SDKLIB_GetMasterSerialNumber", "SDKLIB_GetMasterVendorInfo",
+    // 0x102ca
+    "SDKLIB_PRICHVIEW_SetDisplayPosition", "SDKLIB_GetApplicationHeadInfoA", "SDKLIB_GetApplicationHeadInfoW",
+    // 0x102cd
+    "SDKLIB__FreeFindResInfo", "SDKLIB_GetWholeWord", "SDKLIB_LoadWordGrammarLib",
+    // 0x102d0
+    "SDKLIB_FreeWordGrammarLib", "SDKLIB_mount_file_disk", "SDKLIB_umount_file_disk",
+    // 0x102d3
+    "SDKLIB___close", "SDKLIB___commit", "SDKLIB___creat",
+    // 0x102d6
+    "SDKLIB___dup", "SDKLIB___wcreat", "SDKLIB___eof",
+    // 0x102d9
+    "SDKLIB___get_errno", "SDKLIB___lseek", "SDKLIB___lseeki64",
+    // 0x102dc
+    "SDKLIB___open", "SDKLIB___wopen", "SDKLIB___read",
+    // 0x102df
+    "SDKLIB___set_errno", "SDKLIB___tell", "SDKLIB___telli64",
+    // 0x102e2
+    "SDKLIB___truncate", "SDKLIB___write", "SDKLIB__MultiByteToWideChar",
+    // 0x102e5
+    "SDKLIB__WideCharToMultiByte",
+];

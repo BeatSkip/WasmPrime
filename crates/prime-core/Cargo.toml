@@ -1,0 +1,8 @@
+[package]
+name = "prime-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HP Prime G2 SoC emulation core: ARMv7-A interpreter, memory bus, firmware image loader"
+
+[dependencies]
