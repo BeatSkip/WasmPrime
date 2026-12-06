@@ -1975,7 +1975,7 @@ pub fn state(number: u32) -> ServiceState {
 
         // ---- timers
         s::SET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:52 (weak return 0; we also remember the handler)" },
-        s::GET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:54 (weak return 0; round-trips SetTimer1IntHandler)" },
+        s::GET_TIMER1_HANDLER => Invented { reference: "refs/primeshim/src/syscall_stubs.c:54 (weak return 0; we round-trip SetTimer1IntHandler)" },
 
         // ---- heap: guest-RAM bump arena (no host pointer may enter guest RAM)
         s::LMALLOC => Ported { reference: "refs/primeshim/src/system_shim.c:162 (malloc; here a guest-RAM bump arena)" },
@@ -1997,7 +1997,7 @@ pub fn state(number: u32) -> ServiceState {
         s::GET_MODULE_FILE_NAME_A => Ported { reference: "refs/primeshim/src/system_shim.c:58 (A:\\WINDOW\\SYSTEM\\SDKLIB.DLL for the magic handle)" },
         s::FIND_RESOURCE_W => Ported { reference: "refs/primeshim/src/syscall_stubs.c:665 (weak return 0)" },
         s::FREE_LIBRARY => Invented { reference: "refs/primeshim/src/syscall_stubs.c:669 (weak return 0; we answer success for the magic SDKLIB handle)" },
-        s::GET_APPLICATION_HEAD_INFO_A => Ported { reference: "refs/primeshim/src/syscall_stubs.c:721 (weak return 0; we also zero the 0x84-byte loader_applet_info_t, refs/primeshim/src/filesystem.c)" },
+        s::GET_APPLICATION_HEAD_INFO_A => Invented { reference: "refs/primeshim/src/syscall_stubs.c:721 (return 0 matches the weak stub; zeroing the 0x84-byte loader_applet_info_t, refs/primeshim/src/filesystem.c, is ours — the reference leaves the buffer untouched)" },
         s::PROGRAM_IS_RUNNING_A => Invented { reference: "refs/primeshim/src/system_shim.c:34 (152-byte descriptor, +0x58 running, +0x70 data file; the reference gates on \\\\.\\ARMFIR.ROM, we answer for any non-empty path)" },
 
         // ---- DOS path helpers and the built-in file table
