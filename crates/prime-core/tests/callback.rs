@@ -228,10 +228,11 @@ fn callbacks_suppressed_when_the_irq_is_disabled() {
 /// same number in wasm (the spec's cross-parity "same step in native and
 /// wasm").
 ///
-/// N = 147, measured on this fixture: the bring-up starts the timer around
-/// step ~81.8k (23,977 ticks elapse by the 2M budget), and each cycle is
-/// 163 ticks = 13,040 steps, so the 147th delivery is the last one whose
-/// cycle completes inside the budget.
+/// N = 123, measured on this fixture after P3: `GetActiveLCD` hands out the
+/// real 320x240x4 pane during early bring-up, shifting the firmware's timer
+/// start write from step 81,808 to step 389,045 (`(2,000,000 − 389,045) ÷ 80
+/// = 20,136` ticks elapsed by 2M, and `20,136 ÷ 163 = 123` completed
+/// 13,040-step cycles).
 #[test]
 fn native_delivery_count_at_two_million() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,7 +241,7 @@ fn native_delivery_count_at_two_million() {
     soc.cpu.bus.timer.set_steps_per_tick(80);
     let report = soc.run(2_000_000);
     assert_eq!(report.steps, 2_000_000, "the timed boot runs to the budget");
-    assert_eq!(report.callbacks, 147, "N: the measured native delivery count");
+    assert_eq!(report.callbacks, 123, "N: the measured native delivery count");
     eprintln!(
         "N measurement: callbacks={}, first_suppressed={:?}, ticks={}, pending={}",
         report.callbacks, report.callback_first_suppressed, report.ticks, report.timer_pending

@@ -277,7 +277,7 @@ if (keyZero) {
 
 check('LCD received at least one upload', lcd.uploads > 0, `${lcd.uploads} uploads`);
 check('LCD canvas is 320x240', lcd.lastWidth === 320 && lcd.lastHeight === 240, `${lcd.lastWidth}x${lcd.lastHeight}`);
-if (query.includes('fb=')) {
+if (query.includes('fb=') || getElementById('fbOn').checked) {
   check('framebuffer badge reports an address', /@ 0x[0-9a-f]{8}/.test(text('fbStatus')), text('fbStatus'));
   check('framebuffer badge reports the geometry and version',
     /320x240 · version \d+/.test(text('fbStatus')), text('fbStatus'));
@@ -288,7 +288,16 @@ if (query.includes('fb=')) {
     check('a stopped machine repaints nothing', lcd.uploads === uploadsBefore,
       `${lcd.uploads - uploadsBefore} extra upload(s)`);
   } else {
-    check('a live machine uploads only when instructions advance', true, 'loop still running — skipped');
+    const instrText = () => Number(text('instr').replace(/,/g, ''));
+    const beforePause = instrText();
+    for (let i = 0; i < 20 && instrText() === beforePause; i += 1) frame();
+    check('machine is live before the pause', instrText() > beforePause,
+      `${beforePause.toLocaleString()} -> ${instrText().toLocaleString()}`);
+    getElementById('run').dispatch('click');
+    const uploadsBefore = lcd.uploads;
+    for (let i = 0; i < 10; i += 1) frame();
+    check('a paused machine repaints nothing', lcd.uploads === uploadsBefore,
+      `${lcd.uploads - uploadsBefore} extra upload(s)`);
   }
 } else {
   check('status placeholder names the panel as non-output',

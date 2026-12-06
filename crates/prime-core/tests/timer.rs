@@ -185,7 +185,11 @@ fn the_firmwares_timer_writes_read_back() {
 #[test]
 fn the_block_is_no_longer_unmapped() {
     let Some(mut soc) = boot() else { return };
-    let report = soc.run(200_000);
+    // P3: `GetActiveLCD` hands out a zeroed 320x240x4 pane (~300 KB) during
+    // early bring-up, which adds ~307,237 zeroing instructions before the
+    // timer config runs (bringing the third timer write from step 81,808 to
+    // step 389,045). 450,000 steps covers the full bring-up sequence cleanly.
+    let report = soc.run(450_000);
     assert!(report.unmapped.iter().all(|a| !(BASE..BASE + 0x44).contains(a)),
         "the timer block is a mapped device now: {:?}", report.unmapped);
     // The traffic is still recorded: the firmware's real timer config shows

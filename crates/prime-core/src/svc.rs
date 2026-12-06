@@ -347,9 +347,40 @@ const THREAD_FLAG_DEFERRED: u32 = 0x08;
 pub const RECENT_LEN: usize = 8;
 
 /// Bump arena reserved for HLE objects, below the firmware stack.
-const ARENA_BYTES: u32 = 4 * 1024 * 1024;
+/// Raised from 4 MiB to 16 MiB so virtual LCD panes (`~309 KB` each) and
+/// interactive heap allocations have ample room inside the 64 MiB DRAM window.
+const ARENA_BYTES: u32 = 16 * 1024 * 1024;
 /// Stack headroom kept free above the arena (soc.rs puts sp at `ram_end - 0x1000`).
 const STACK_RESERVE: u32 = 0x0004_0000;
+
+/// P3 display geometry and `LCD_MAGIC` / `GuestLCD` layout constants
+/// (`docs/evidence/2026-12-06-p3-lcd-research-notes.md` §1–§3).
+pub const LCD_WIDTH: u16 = 320;
+pub const LCD_HEIGHT: u16 = 240;
+pub const LCD_BPP: u16 = 32;
+pub const LCD_STRIDE: u16 = 1280;
+pub const LCD_MAGIC_TAG: u16 = 0x5850;
+pub const LCD_MAGIC_SIZE: u32 = 0x14;
+pub const GUEST_LCD_HEADER_SIZE: u32 = 0x100;
+const LCD_DEFAULT_BK_COLOR: u32 = 0x00ff_ffff;
+const LCD_DEFAULT_FG_COLOR: u32 = 0x0000_0000;
+const LCD_DEFAULT_TRANSPARENT_COLOR: u32 = 0x00ff_00ff;
+
+/// Active pane geometry resolved from guest RAM (`LCD_MAGIC` at `magic_va`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveLcdInfo {
+    /// Guest VA of the 4-byte `GetActiveLCD` pointer cell (`LCD_MAGIC**`).
+    pub cell_va: u32,
+    /// Guest VA of the active pane's 20-byte `LCD_MAGIC` header.
+    pub magic_va: u32,
+    /// Guest VA of the active pane's pixel buffer (`window1_bufferstart`).
+    pub buffer_va: u32,
+    pub width: u16,
+    pub height: u16,
+    pub pixel_bits: u16,
+    pub stride: u16,
+    pub brightness: u16,
+}
 /// Bytes of the executable window reserved for the "return 0" stub page.
 const STUB_MARGIN: u32 = 0x100;
 /// Bytes per stub cell (two words used, room for a Thumb tail).
@@ -874,6 +905,66 @@ pub struct OpenFile {
     pub pos: usize,
 }
 
+/// Resolved 32bpp surface inside guest DRAM for pixel/blit services.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedSurface {
+    magic_va: u32,
+    pixels_va: u32,
+    width: i32,
+    height: i32,
+    stride_bytes: u32,
+}
+
+#[derive(Debug, Clone)]
+struct LcdState {
+    /// Guest VA of the 4-byte `GetActiveLCD` pointer cell (`*cell = active_magic_va`).
+    cell_va: u32,
+    /// Guest VA of the real 320x240 pane's `GuestLCD` object (`magic` at `+0x100`).
+    real_pane_va: u32,
+    /// Current `GetRealLCD` / `SetRealLCD` handle.
+    real_handle: u32,
+    /// Current `SetToVirtualLCD` handle (0 when none).
+    virtual_handle: u32,
+    /// Current active LCD handle (`SetActiveLCD` / `SetToVirtualLCD` / `SetToRealLCD`).
+    active_handle: u32,
+    /// Optional `SetDCObject` override on the real LCD handle.
+    real_dc_magic_override: u32,
+    /// Allocated virtual / compatible LCD handles.
+    virtual_lcds: Vec<u32>,
+    bk_color: u32,
+    fg_color: u32,
+    transparent_color: u32,
+    clip_left: i16,
+    clip_top: i16,
+    clip_right: i16,
+    clip_bottom: i16,
+    brightness_level: u16,
+    support_double_lcd: i32,
+}
+
+impl Default for LcdState {
+    fn default() -> Self {
+        Self {
+            cell_va: 0,
+            real_pane_va: 0,
+            real_handle: 0,
+            virtual_handle: 0,
+            active_handle: 0,
+            real_dc_magic_override: 0,
+            virtual_lcds: Vec::new(),
+            bk_color: LCD_DEFAULT_BK_COLOR,
+            fg_color: LCD_DEFAULT_FG_COLOR,
+            transparent_color: LCD_DEFAULT_TRANSPARENT_COLOR,
+            clip_left: 0,
+            clip_top: 0,
+            clip_right: (LCD_WIDTH - 1) as i16,
+            clip_bottom: (LCD_HEIGHT - 1) as i16,
+            brightness_level: 2,
+            support_double_lcd: -1,
+        }
+    }
+}
+
 struct State {
     generation: u32,
     arena_start: u32,
@@ -883,6 +974,7 @@ struct State {
     /// Live blocks handed out by `lmalloc`/`AllocBlock`: (addr, size).
     blocks: Vec<(u32, u32)>,
     queues: Vec<Queue>,
+    lcd: LcdState,
     /// First-hit order and per-entry counters.
     order: Vec<u32>,
     counts: Vec<u32>,
@@ -961,6 +1053,7 @@ impl State {
             objects: Vec::new(),
             blocks: Vec::new(),
             queues: Vec::new(),
+            lcd: LcdState::default(),
             order: Vec::new(),
             counts: Vec::new(),
             first_pc: Vec::new(),
@@ -1140,6 +1233,267 @@ impl State {
                 waiter_pc: 0,
             }),
         }
+    }
+
+    /// Allocate a contiguous `GuestLCD + LCD_MAGIC + pixels + secondBuffer` pane
+    /// in guest DRAM (`refs/primeu2/PrimU/svc_gdi.cpp:1999-2051` and
+    /// `docs/evidence/2026-12-06-p3-lcd-research-notes.md` §1–§2).
+    fn alloc_lcd_pane(&mut self, cpu: &mut Cpu, w: u16, h: u16, stride: u32, unk1_0: u32) -> Option<u32> {
+        let min_stride = (((w as u32) * 32 + 31) / 32) * 4;
+        let stride = stride.max(min_stride);
+        let buf_size = stride.checked_mul(h as u32)?;
+        let total_bytes = GUEST_LCD_HEADER_SIZE
+            .checked_add(LCD_MAGIC_SIZE)?
+            .checked_add(buf_size)?
+            .checked_add(stride)?;
+        let vp = self.alloc(cpu, total_bytes)?;
+        let magic_va = vp + GUEST_LCD_HEADER_SIZE;
+        let buf_va = magic_va + LCD_MAGIC_SIZE;
+
+        // GuestLCD header (0x100 bytes; refs/primeu2/PrimU/svc_gdi.cpp:241-262)
+        cpu.bus.write32(vp + 0x00, magic_va);
+        cpu.bus.write32(vp + 0x04, buf_va + buf_size);
+        cpu.bus.write32(vp + 0x08, buf_size);
+        cpu.bus.write32(vp + 0x0c, self.lcd.bk_color);
+        cpu.bus.write32(vp + 0x10, self.lcd.transparent_color);
+        cpu.bus.write32(vp + 0x18, self.lcd.fg_color);
+        cpu.bus.write16(vp + 0x6c, 0);
+        cpu.bus.write16(vp + 0x6e, 0);
+        cpu.bus.write16(vp + 0x70, (w.saturating_sub(1)) as u32);
+        cpu.bus.write16(vp + 0x72, (h.saturating_sub(1)) as u32);
+        cpu.bus.write16(vp + 0x84, w as u32);
+        cpu.bus.write16(vp + 0x86, h as u32);
+
+        // LCD_MAGIC (0x14 bytes; refs/primeshim/src/platform/lcd_pc.c:20-29,
+        // refs/primeu2/PrimU/LCD.h:5-18)
+        cpu.bus.write16(magic_va + 0x00, LCD_MAGIC_TAG as u32);
+        cpu.bus.write16(magic_va + 0x02, w as u32);
+        cpu.bus.write16(magic_va + 0x04, h as u32);
+        cpu.bus.write16(magic_va + 0x06, LCD_BPP as u32);
+        cpu.bus.write16(magic_va + 0x08, (stride.min(u16::MAX as u32)) as u32);
+        cpu.bus.write16(magic_va + 0x0a, self.lcd.brightness_level as u32);
+        cpu.bus.write32(magic_va + 0x0c, unk1_0);
+        cpu.bus.write32(magic_va + 0x10, buf_va);
+
+        self.journal(vp, 0x00, magic_va, "lcd.magic_ptr");
+        self.journal(magic_va, 0x10, buf_va, "lcd.window1_bufferstart");
+        Some(vp)
+    }
+
+    /// Lazily initialise the real 320x240 pane and the 4-byte `GetActiveLCD`
+    /// pointer cell (`LCD_MAGIC**`) on first LCD service call.
+    fn ensure_lcd(&mut self, cpu: &mut Cpu) -> bool {
+        if self.lcd.cell_va != 0 && self.lcd.real_pane_va != 0 {
+            return true;
+        }
+        let Some(real_pane) = self.alloc_lcd_pane(cpu, LCD_WIDTH, LCD_HEIGHT, LCD_STRIDE as u32, 8) else {
+            return false;
+        };
+        let Some(cell) = self.alloc(cpu, 4) else {
+            return false;
+        };
+        let real_magic = real_pane + GUEST_LCD_HEADER_SIZE;
+        cpu.bus.write32(cell, real_magic);
+        self.journal(cell, 0x00, real_magic, "GetActiveLCD.cell");
+        self.lcd.real_pane_va = real_pane;
+        self.lcd.cell_va = cell;
+        self.lcd.real_handle = cell;
+        self.lcd.active_handle = cell;
+        true
+    }
+
+    fn is_real_lcd_handle(&self, vp: u32) -> bool {
+        if vp == 0 || self.lcd.cell_va == 0 {
+            return false;
+        }
+        let real_magic = self.lcd.real_pane_va + GUEST_LCD_HEADER_SIZE;
+        vp == self.lcd.real_handle
+            || vp == self.lcd.cell_va
+            || vp == self.lcd.real_pane_va
+            || vp == real_magic
+    }
+
+    /// Resolve a guest handle (`GetActiveLCD` cell, `LCD_MAGIC*`, or `GuestLCD*`)
+    /// into its `LCD_MAGIC` header VA inside DRAM.
+    fn resolve_lcd_magic(&self, cpu: &Cpu, vp: u32) -> Option<u32> {
+        if vp == 0 {
+            return None;
+        }
+        let base = cpu.bus.base;
+        let ram = &cpu.bus.ram;
+        let in_ram = |addr: u32, len: usize| -> bool {
+            addr.checked_sub(base)
+                .map(|off| (off as usize).checked_add(len).map_or(false, |end| end <= ram.len()))
+                .unwrap_or(false)
+        };
+        let peek16 = |addr: u32| -> u16 {
+            let off = (addr - base) as usize;
+            u16::from_le_bytes([ram[off], ram[off + 1]])
+        };
+        let peek32 = |addr: u32| -> u32 {
+            let off = (addr - base) as usize;
+            u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]])
+        };
+
+        let real_magic = self.lcd.real_pane_va.wrapping_add(GUEST_LCD_HEADER_SIZE);
+        if self.is_real_lcd_handle(vp) {
+            if self.lcd.real_dc_magic_override != 0 && vp != real_magic {
+                if in_ram(self.lcd.real_dc_magic_override, LCD_MAGIC_SIZE as usize) {
+                    return Some(self.lcd.real_dc_magic_override);
+                }
+            }
+            if in_ram(real_magic, LCD_MAGIC_SIZE as usize) {
+                return Some(real_magic);
+            }
+            return None;
+        }
+
+        if !in_ram(vp, LCD_MAGIC_SIZE as usize) {
+            return None;
+        }
+        if peek16(vp) == LCD_MAGIC_TAG {
+            return Some(vp);
+        }
+        let inner = peek32(vp);
+        if inner != 0 && in_ram(inner, LCD_MAGIC_SIZE as usize) {
+            return Some(inner);
+        }
+        None
+    }
+
+    /// Resolve a guest handle into a drawable 32bpp surface in DRAM.
+    fn resolve_surface(&self, cpu: &Cpu, vp: u32) -> Option<ResolvedSurface> {
+        let magic_va = self.resolve_lcd_magic(cpu, vp)?;
+        let base = cpu.bus.base;
+        let ram = &cpu.bus.ram;
+        let off = (magic_va - base) as usize;
+        let w = u16::from_le_bytes([ram[off + 2], ram[off + 3]]) as i32;
+        let h = u16::from_le_bytes([ram[off + 4], ram[off + 5]]) as i32;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let bpp = {
+            let raw = u16::from_le_bytes([ram[off + 6], ram[off + 7]]) as u32;
+            if raw == 0 { 32 } else { raw }
+        };
+        let raw_stride = u16::from_le_bytes([ram[off + 8], ram[off + 9]]) as u32;
+        let stride_bytes = if raw_stride != 0 {
+            raw_stride
+        } else {
+            (((w as u32) * bpp + 31) / 32) * 4
+        };
+        let win1 = u32::from_le_bytes([ram[off + 16], ram[off + 17], ram[off + 18], ram[off + 19]]);
+        let pixels_va = if win1 != 0 {
+            win1
+        } else {
+            let pal = if bpp <= 8 { (1u32 << bpp) * 4 } else { 0 };
+            magic_va.wrapping_add(LCD_MAGIC_SIZE).wrapping_add(pal)
+        };
+        let need = (stride_bytes as usize)
+            .checked_mul((h - 1) as usize)?
+            .checked_add(((w as u32 * bpp + 7) / 8) as usize)?;
+        let px_off = pixels_va.checked_sub(base)? as usize;
+        if px_off.checked_add(need)? > ram.len() {
+            return None;
+        }
+        Some(ResolvedSurface {
+            magic_va,
+            pixels_va,
+            width: w,
+            height: h,
+            stride_bytes,
+        })
+    }
+
+    /// Synchronise `*cell_va` (`GetActiveLCD` pointer cell) with `active_handle`
+    /// so guest code that re-reads `*GetActiveLCD()` observes pane switches.
+    fn sync_active_lcd_cell(&self, cpu: &mut Cpu) {
+        if self.lcd.cell_va == 0 {
+            return;
+        }
+        let handle = if self.lcd.active_handle != 0 {
+            self.lcd.active_handle
+        } else {
+            self.lcd.real_handle
+        };
+        if let Some(magic_va) = self.resolve_lcd_magic(cpu, handle) {
+            cpu.bus.write32(self.lcd.cell_va, magic_va);
+        }
+    }
+
+    fn active_surface(&mut self, cpu: &mut Cpu) -> Option<ResolvedSurface> {
+        if !self.ensure_lcd(cpu) {
+            return None;
+        }
+        let handle = if self.lcd.active_handle != 0 {
+            self.lcd.active_handle
+        } else {
+            self.lcd.real_handle
+        };
+        self.resolve_surface(cpu, handle)
+            .or_else(|| self.resolve_surface(cpu, self.lcd.real_handle))
+    }
+
+    fn reset_clip_to_magic(&mut self, cpu: &Cpu, magic_va: u32) {
+        let off = (magic_va - cpu.bus.base) as usize;
+        let ram = &cpu.bus.ram;
+        let w = u16::from_le_bytes([ram[off + 2], ram[off + 3]]);
+        let h = u16::from_le_bytes([ram[off + 4], ram[off + 5]]);
+        if w > 0 && h > 0 {
+            self.lcd.clip_left = 0;
+            self.lcd.clip_top = 0;
+            self.lcd.clip_right = (w - 1) as i16;
+            self.lcd.clip_bottom = (h - 1) as i16;
+        }
+    }
+
+    /// Snapshot the active LCD descriptor from guest DRAM without generating
+    /// MMIO/bus read side effects.
+    fn active_lcd_info(&self, cpu: &Cpu) -> Option<ActiveLcdInfo> {
+        if self.lcd.cell_va == 0 {
+            return None;
+        }
+        let base = cpu.bus.base;
+        let ram = &cpu.bus.ram;
+        let cell_off = self.lcd.cell_va.checked_sub(base)? as usize;
+        if cell_off.checked_add(4)? > ram.len() {
+            return None;
+        }
+        let magic_va = u32::from_le_bytes([
+            ram[cell_off],
+            ram[cell_off + 1],
+            ram[cell_off + 2],
+            ram[cell_off + 3],
+        ]);
+        let m_off = magic_va.checked_sub(base)? as usize;
+        if m_off.checked_add(LCD_MAGIC_SIZE as usize)? > ram.len() {
+            return None;
+        }
+        let tag = u16::from_le_bytes([ram[m_off], ram[m_off + 1]]);
+        if tag != LCD_MAGIC_TAG {
+            return None;
+        }
+        let width = u16::from_le_bytes([ram[m_off + 2], ram[m_off + 3]]);
+        let height = u16::from_le_bytes([ram[m_off + 4], ram[m_off + 5]]);
+        let pixel_bits = u16::from_le_bytes([ram[m_off + 6], ram[m_off + 7]]);
+        let stride = u16::from_le_bytes([ram[m_off + 8], ram[m_off + 9]]);
+        let brightness = u16::from_le_bytes([ram[m_off + 10], ram[m_off + 11]]);
+        let buffer_va = u32::from_le_bytes([
+            ram[m_off + 16],
+            ram[m_off + 17],
+            ram[m_off + 18],
+            ram[m_off + 19],
+        ]);
+        Some(ActiveLcdInfo {
+            cell_va: self.lcd.cell_va,
+            magic_va,
+            buffer_va,
+            width,
+            height,
+            pixel_bits,
+            stride,
+            brightness,
+        })
     }
 
     fn find(&self, addr: u32, kind: Kind) -> Option<usize> {
@@ -1418,6 +1772,19 @@ pub fn wait_blocks() -> Vec<WaitStat> {
     })
 }
 
+/// Active LCD pane geometry read from the guest's `GetActiveLCD` cell and
+/// `LCD_MAGIC` header (`None` until the firmware or a test initialises an LCD
+/// service on `cpu`).
+pub fn active_lcd(cpu: &Cpu) -> Option<ActiveLcdInfo> {
+    STATE.with(|cell| {
+        let st = cell.borrow();
+        if st.generation != GENERATION || cpu.svc_heap != GENERATION {
+            return None;
+        }
+        st.active_lcd_info(cpu)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
@@ -1562,6 +1929,40 @@ mod s {
     pub const LCALLOC: u32 = 0x10038;
     pub const LREALLOC: u32 = 0x10039;
     pub const LFREE: u32 = 0x1003a;
+    // P3 display & GDI pane services (interruptmap.txt:103-152, 710)
+    pub const SET_TRANSPARENT_COLOR: u32 = 0x10065;
+    pub const GET_TRANSPARENT_COLOR: u32 = 0x10066;
+    pub const RGB_SET_BK_COLOR: u32 = 0x10067;
+    pub const RGB_SET_COLOR: u32 = 0x10068;
+    pub const RGB_GET_BK_COLOR: u32 = 0x10069;
+    pub const RGB_GET_COLOR: u32 = 0x1006a;
+    pub const GET_PIXEL: u32 = 0x1006f;
+    pub const SET_PIXEL: u32 = 0x10070;
+    pub const SET_DRAW_AREA: u32 = 0x10073;
+    pub const GET_DRAW_AREA: u32 = 0x10074;
+    pub const FILL_RECT: u32 = 0x10077;
+    pub const CLEAR_SCREEN: u32 = 0x1007e;
+    pub const CLEAR_SET_AREA: u32 = 0x1007f;
+    pub const GET_REAL_LCD: u32 = 0x10084;
+    pub const SET_TO_REAL_LCD: u32 = 0x10085;
+    pub const SET_TO_VIRTUAL_LCD: u32 = 0x10086;
+    pub const CREATE_VIRTUAL_LCD: u32 = 0x10087;
+    pub const DELETE_VIRTUAL_LCD: u32 = 0x10088;
+    pub const BIT_BLT: u32 = 0x10089;
+    pub const FILLRECT_RAW: u32 = 0x1008a;
+    pub const SET_ACTIVE_LCD: u32 = 0x1008b;
+    pub const SET_REAL_LCD: u32 = 0x1008c;
+    pub const GET_ACTIVE_LCD: u32 = 0x1008d;
+    pub const CREATE_COMPATIBLE_LCD: u32 = 0x1008e;
+    pub const DELETE_LCD: u32 = 0x10090;
+    pub const SELECT_LCD_OBJECT: u32 = 0x10091;
+    pub const DELETE_LCD_OBJECT: u32 = 0x10092;
+    pub const SET_DC_OBJECT: u32 = 0x10093;
+    pub const GET_WINDOW_SIZE: u32 = 0x10094;
+    pub const GET_MAX_SCR_X: u32 = 0x10190;
+    pub const GET_MAX_SCR_Y: u32 = 0x10191;
+    pub const SET_CURRENT_VIDEO_DEVICE: u32 = 0x102c4;
+    pub const SET_SUPPORT_DOUBLE_LCD: u32 = 0x102c5;
     pub const GET_SYS_TIME: u32 = 0x100a5;
     pub const GET_LANGUAGE_TYPE: u32 = 0x100a9;
     pub const GET_MASTER_ID_INFO: u32 = 0x100c1;
@@ -1907,6 +2308,209 @@ fn fill_find_match(cpu: &mut Cpu, ctx: u32, h: &mut FindHandle) {
     cpu.bus.write32(ctx + 0x20, 0); // atime
     cpu.bus.write8(ctx + 0x24, h.attrib_mask & 0xff);
     cpu.bus.write8(ctx + 0x25, if entry.is_dir { ATTR_DIR } else { 0 });
+}
+
+/// Fill an inclusive rectangle `[x0..=x1, y0..=y1]` on `surf` clipped to `lcd`'s
+/// active clip rect and surface bounds (`refs/primeu2/PrimU/svc_gdi.cpp:524-540`).
+fn lcd_fill_rect(cpu: &mut Cpu, lcd: &LcdState, surf: ResolvedSurface, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let (y0, y1) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    let x0 = x0.max(lcd.clip_left as i32).max(0);
+    let y0 = y0.max(lcd.clip_top as i32).max(0);
+    let x1 = x1.min(lcd.clip_right as i32).min(surf.width - 1);
+    let y1 = y1.min(lcd.clip_bottom as i32).min(surf.height - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let px = (0xff00_0000u32 | (color & 0x00ff_ffff)).to_le_bytes();
+    let base = cpu.bus.base;
+    let ram = &mut cpu.bus.ram;
+    for y in y0..=y1 {
+        let row_va = surf.pixels_va + (y as u32) * surf.stride_bytes;
+        let row_off = (row_va - base) as usize;
+        for x in x0..=x1 {
+            let off = row_off + (x as usize) * 4;
+            ram[off..off + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Read one source pixel in `0xAARRGGBB` format from an `LCD_MAGIC` surface
+/// (`refs/primeu2/PrimU/svc_gdi.cpp:594-656`).
+fn lcd_read_source_argb(ram: &[u8], base: u32, magic_va: u32, pixels_va: u32, stride_bytes: u32, sx: i32, sy: i32) -> u32 {
+    let m_off = (magic_va - base) as usize;
+    let bpp = {
+        let raw = u16::from_le_bytes([ram[m_off + 6], ram[m_off + 7]]) as u32;
+        if raw == 0 { 32 } else { raw }
+    };
+    let row_off = (pixels_va - base) as usize + (sy as usize) * (stride_bytes as usize);
+    match bpp {
+        32 => {
+            let i = row_off + (sx as usize) * 4;
+            u32::from_le_bytes([ram[i], ram[i + 1], ram[i + 2], ram[i + 3]])
+        }
+        24 => {
+            let i = row_off + (sx as usize) * 3;
+            0xff00_0000 | (ram[i] as u32) | ((ram[i + 1] as u32) << 8) | ((ram[i + 2] as u32) << 16)
+        }
+        16 => {
+            let i = row_off + (sx as usize) * 2;
+            let v = u16::from_le_bytes([ram[i], ram[i + 1]]) as u32;
+            let r = ((v >> 11) & 0x1f) * 255 / 31;
+            let g = ((v >> 5) & 0x3f) * 255 / 63;
+            let b = (v & 0x1f) * 255 / 31;
+            0xff00_0000 | (r << 16) | (g << 8) | b
+        }
+        8 => {
+            let idx = ram[row_off + sx as usize] as usize;
+            let unk1_0 = u32::from_le_bytes([ram[m_off + 12], ram[m_off + 13], ram[m_off + 14], ram[m_off + 15]]);
+            if let Some(p_off) = unk1_0.checked_sub(base).map(|o| o as usize + idx * 4) {
+                if p_off + 4 <= ram.len() {
+                    return 0xff00_0000 | (u32::from_le_bytes([ram[p_off], ram[p_off + 1], ram[p_off + 2], ram[p_off + 3]]) & 0x00ff_ffff);
+                }
+            }
+            0xff00_0000 | ((idx as u32) * 0x010101)
+        }
+        _ => 0xff00_0000,
+    }
+}
+
+/// Blit a rectangle between two resolved surfaces (`_BitBlt`, `SetToRealLCD`,
+/// `SetToVirtualLCD`; `refs/primeu2/PrimU/svc_gdi.cpp:660-807`).
+fn lcd_blit_surface(
+    cpu: &mut Cpu,
+    transparent_color: u32,
+    dst: ResolvedSurface,
+    mut dx: i32,
+    mut dy: i32,
+    mut w: i32,
+    mut h: i32,
+    src: ResolvedSurface,
+    mut sx: i32,
+    mut sy: i32,
+    rop: i32,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if dx < 0 {
+        w += dx;
+        sx -= dx;
+        dx = 0;
+    }
+    if dy < 0 {
+        h += dy;
+        sy -= dy;
+        dy = 0;
+    }
+    if sx < 0 {
+        w += sx;
+        dx -= sx;
+        sx = 0;
+    }
+    if sy < 0 {
+        h += sy;
+        dy -= sy;
+        sy = 0;
+    }
+    if dx + w > dst.width {
+        w = dst.width - dx;
+    }
+    if dy + h > dst.height {
+        h = dst.height - dy;
+    }
+    if sx + w > src.width {
+        w = src.width - sx;
+    }
+    if sy + h > src.height {
+        h = src.height - sy;
+    }
+    if w <= 0 || h <= 0 {
+        return;
+    }
+
+    let base = cpu.bus.base;
+    let ram = &mut cpu.bus.ram;
+    let dst_bpp = {
+        let m_off = (dst.magic_va - base) as usize;
+        let raw = u16::from_le_bytes([ram[m_off + 6], ram[m_off + 7]]) as u32;
+        if raw == 0 { 32 } else { raw }
+    };
+    if dst_bpp != 32 {
+        return;
+    }
+
+    let const_alpha = if rop == 15 {
+        ((lcd_read_source_argb(ram, base, src.magic_va, src.pixels_va, src.stride_bytes, sx, sy) >> 24) & 0xff) as i32
+    } else {
+        0xff
+    };
+    let same_buf = dst.pixels_va == src.pixels_va && rop == 0;
+    let y_iter: Vec<i32> = if same_buf && dy > sy {
+        (0..h).rev().collect()
+    } else {
+        (0..h).collect()
+    };
+    let x_iter: Vec<i32> = if same_buf && dy == sy && dx > sx {
+        (0..w).rev().collect()
+    } else {
+        (0..w).collect()
+    };
+    let transp = transparent_color & 0x00ff_ffff;
+
+    for row in y_iter {
+        let ty = dy + row;
+        let dst_row_off = (dst.pixels_va - base) as usize + (ty as usize) * (dst.stride_bytes as usize);
+        for &col in &x_iter {
+            let tx = dx + col;
+            let spx = lcd_read_source_argb(ram, base, src.magic_va, src.pixels_va, src.stride_bytes, sx + col, sy + row);
+            let alpha = ((spx >> 24) & 0xff) as i32;
+            let srgb = spx & 0x00ff_ffff;
+            let d_off = dst_row_off + (tx as usize) * 4;
+            let drgb = u32::from_le_bytes([ram[d_off], ram[d_off + 1], ram[d_off + 2], ram[d_off + 3]]) & 0x00ff_ffff;
+
+            let out = match rop {
+                0 => srgb,
+                1 => {
+                    if srgb == transp {
+                        continue;
+                    }
+                    srgb
+                }
+                2 => drgb & srgb,
+                3 => drgb | srgb,
+                4 => drgb ^ srgb,
+                14 => {
+                    if alpha == 0xff {
+                        if srgb == transp {
+                            continue;
+                        }
+                        srgb
+                    } else {
+                        blend_rgb(drgb, srgb, alpha)
+                    }
+                }
+                15 => blend_rgb(drgb, srgb, const_alpha),
+                16 => blend_rgb(drgb, srgb, alpha),
+                _ => srgb,
+            };
+            ram[d_off..d_off + 4].copy_from_slice(&(0xff00_0000 | out).to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn blend_rgb(drgb: u32, srgb: u32, alpha: i32) -> u32 {
+    let sr = ((srgb >> 16) & 0xff) as i32;
+    let sg = ((srgb >> 8) & 0xff) as i32;
+    let sb = (srgb & 0xff) as i32;
+    let dr = ((drgb >> 16) & 0xff) as i32;
+    let dg = ((drgb >> 8) & 0xff) as i32;
+    let db = (drgb & 0xff) as i32;
+    let rr = (dr + (((sr - dr) * alpha) >> 8)) as u32 & 0xff;
+    let rg = (dg + (((sg - dg) * alpha) >> 8)) as u32 & 0xff;
+    let rb = (db + (((sb - db) * alpha) >> 8)) as u32 & 0xff;
+    (rr << 16) | (rg << 8) | rb
 }
 
 /// Run one service. Returns `(value_for_r0, implemented)`.
@@ -2302,6 +2906,442 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             (0, true)
         }
         s::CHECK_LCD_ON => (if st.lcd_on { 1 } else { 0 }, true),
+
+        // ---- P3 LCD panes & GDI pixel path --------------------------------
+        s::GET_ACTIVE_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            st.lcd_on = true;
+            (st.lcd.cell_va, true)
+        }
+        s::GET_REAL_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            (st.lcd.real_handle, true)
+        }
+        s::SET_REAL_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let prev = st.lcd.real_handle;
+            if a0 != 0 {
+                st.lcd.real_handle = a0;
+            }
+            (prev, true)
+        }
+        s::SET_ACTIVE_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let prev = st.lcd.active_handle;
+            if a0 != 0 {
+                st.lcd.active_handle = a0;
+                if let Some(magic_va) = st.resolve_lcd_magic(cpu, a0) {
+                    st.reset_clip_to_magic(cpu, magic_va);
+                }
+                st.sync_active_lcd_cell(cpu);
+            }
+            (prev, true)
+        }
+        s::CREATE_VIRTUAL_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let w = if (a0 as i32) <= 0 { LCD_WIDTH } else { (a0 as i32).min(u16::MAX as i32) as u16 };
+            let h = if (a1 as i32) <= 0 { LCD_HEIGHT } else { (a1 as i32).min(u16::MAX as i32) as u16 };
+            let stride = if (a2 as i32) < 0 { 0 } else { a2 };
+            let Some(vp) = st.alloc_lcd_pane(cpu, w, h, stride, 0) else {
+                st.last_error = OS_ERR_NO_MEMORY;
+                return (0, true);
+            };
+            st.lcd.virtual_lcds.push(vp);
+            (vp, true)
+        }
+        s::DELETE_VIRTUAL_LCD => {
+            if a0 == 0 || !st.ensure_lcd(cpu) || st.is_real_lcd_handle(a0) {
+                return (0, true);
+            }
+            if st.lcd.active_handle == a0 {
+                st.lcd.active_handle = st.lcd.real_handle;
+                st.lcd.clip_left = 0;
+                st.lcd.clip_top = 0;
+                st.lcd.clip_right = (LCD_WIDTH - 1) as i16;
+                st.lcd.clip_bottom = (LCD_HEIGHT - 1) as i16;
+                st.sync_active_lcd_cell(cpu);
+            }
+            if st.lcd.virtual_handle == a0 {
+                st.lcd.virtual_handle = 0;
+            }
+            st.lcd.virtual_lcds.retain(|&v| v != a0);
+            (0, true)
+        }
+        s::SET_TO_REAL_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            st.lcd.active_handle = st.lcd.real_handle;
+            st.lcd.clip_left = 0;
+            st.lcd.clip_top = 0;
+            st.lcd.clip_right = (LCD_WIDTH - 1) as i16;
+            st.lcd.clip_bottom = (LCD_HEIGHT - 1) as i16;
+            if a0 != 0 && st.lcd.virtual_handle != 0 {
+                if let (Some(src), Some(dst)) = (
+                    st.resolve_surface(cpu, st.lcd.virtual_handle),
+                    st.resolve_surface(cpu, st.lcd.real_handle),
+                ) {
+                    let cw = src.width.min(dst.width);
+                    let ch = src.height.min(dst.height);
+                    lcd_blit_surface(cpu, st.lcd.transparent_color, dst, 0, 0, cw, ch, src, 0, 0, 0);
+                }
+            }
+            st.sync_active_lcd_cell(cpu);
+            (0, true)
+        }
+        s::SET_TO_VIRTUAL_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let prev = st.lcd.virtual_handle;
+            if a0 != 0 {
+                st.lcd.virtual_handle = a0;
+                st.lcd.active_handle = a0;
+                if let Some(dst) = st.resolve_surface(cpu, a0) {
+                    st.reset_clip_to_magic(cpu, dst.magic_va);
+                    if a1 != 0 {
+                        if let Some(src) = st.resolve_surface(cpu, st.lcd.real_handle) {
+                            let cw = src.width.min(dst.width);
+                            let ch = src.height.min(dst.height);
+                            lcd_blit_surface(cpu, st.lcd.transparent_color, dst, 0, 0, cw, ch, src, 0, 0, 0);
+                        }
+                    }
+                }
+                st.sync_active_lcd_cell(cpu);
+            }
+            (prev, true)
+        }
+        s::CREATE_COMPATIBLE_LCD => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let Some(vp) = st.alloc(cpu, GUEST_LCD_HEADER_SIZE) else {
+                st.last_error = OS_ERR_NO_MEMORY;
+                return (0, true);
+            };
+            let base = cpu.bus.base;
+            let in_ram = a0
+                .checked_sub(base)
+                .map(|o| (o as usize).saturating_add(GUEST_LCD_HEADER_SIZE as usize) <= cpu.bus.ram.len())
+                .unwrap_or(false);
+            if a0 != 0 && !st.is_real_lcd_handle(a0) && in_ram {
+                for off in (0..GUEST_LCD_HEADER_SIZE).step_by(4) {
+                    let w = cpu.bus.read32(a0 + off);
+                    cpu.bus.write32(vp + off, w);
+                }
+            } else {
+                cpu.bus.write32(vp + 0x0c, st.lcd.bk_color);
+                cpu.bus.write32(vp + 0x10, st.lcd.transparent_color);
+                cpu.bus.write32(vp + 0x18, st.lcd.fg_color);
+                cpu.bus.write16(vp + 0x6c, 0);
+                cpu.bus.write16(vp + 0x6e, 0);
+                cpu.bus.write16(vp + 0x70, (LCD_WIDTH - 1) as u32);
+                cpu.bus.write16(vp + 0x72, (LCD_HEIGHT - 1) as u32);
+                cpu.bus.write16(vp + 0x84, LCD_WIDTH as u32);
+                cpu.bus.write16(vp + 0x86, LCD_HEIGHT as u32);
+            }
+            cpu.bus.write32(vp + 0x00, 0);
+            cpu.bus.write32(vp + 0x04, 0);
+            cpu.bus.write32(vp + 0x08, 0);
+            cpu.bus.write32(vp + 0x80, 0);
+            st.lcd.virtual_lcds.push(vp);
+            (vp, true)
+        }
+        s::DELETE_LCD => {
+            if a0 == 0 || !st.ensure_lcd(cpu) || st.is_real_lcd_handle(a0) {
+                return (0, true);
+            }
+            if st.lcd.active_handle == a0 {
+                st.lcd.active_handle = st.lcd.real_handle;
+                st.lcd.clip_left = 0;
+                st.lcd.clip_top = 0;
+                st.lcd.clip_right = (LCD_WIDTH - 1) as i16;
+                st.lcd.clip_bottom = (LCD_HEIGHT - 1) as i16;
+                st.sync_active_lcd_cell(cpu);
+            }
+            if st.lcd.virtual_handle == a0 {
+                st.lcd.virtual_handle = 0;
+            }
+            st.lcd.virtual_lcds.retain(|&v| v != a0);
+            (1, true)
+        }
+        s::SELECT_LCD_OBJECT => {
+            if a1 == 0 {
+                return (0, true);
+            }
+            invoke(st, cpu, pc, s::SET_DC_OBJECT)
+        }
+        s::DELETE_LCD_OBJECT => (0, true),
+        s::SET_DC_OBJECT => {
+            if a0 == 0 || !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let real_magic = st.lcd.real_pane_va + GUEST_LCD_HEADER_SIZE;
+            if st.is_real_lcd_handle(a0) {
+                let prev = if st.lcd.real_dc_magic_override != 0 {
+                    st.lcd.real_dc_magic_override
+                } else {
+                    real_magic
+                };
+                st.lcd.real_dc_magic_override = if a1 == real_magic { 0 } else { a1 };
+                if st.is_real_lcd_handle(st.lcd.active_handle) {
+                    if let Some(m_va) = st.resolve_lcd_magic(cpu, st.lcd.real_handle) {
+                        st.reset_clip_to_magic(cpu, m_va);
+                    }
+                    st.sync_active_lcd_cell(cpu);
+                }
+                return (prev, true);
+            }
+            let base = cpu.bus.base;
+            let in_ram = a0
+                .checked_sub(base)
+                .map(|o| (o as usize).saturating_add(GUEST_LCD_HEADER_SIZE as usize) <= cpu.bus.ram.len())
+                .unwrap_or(false);
+            if !in_ram {
+                return (0, true);
+            }
+            let prev = cpu.bus.read32(a0 + 0x00);
+            cpu.bus.write32(a0 + 0x00, a1);
+            if let Some(surf) = st.resolve_surface(cpu, a1) {
+                let buf_size = surf.stride_bytes * (surf.height as u32);
+                cpu.bus.write32(a0 + 0x08, buf_size);
+                cpu.bus.write32(a0 + 0x04, surf.pixels_va.wrapping_add(buf_size));
+                cpu.bus.write16(a0 + 0x84, surf.width as u32);
+                cpu.bus.write16(a0 + 0x86, surf.height as u32);
+                cpu.bus.write16(a0 + 0x6c, 0);
+                cpu.bus.write16(a0 + 0x6e, 0);
+                cpu.bus.write16(a0 + 0x70, (surf.width - 1) as u32);
+                cpu.bus.write16(a0 + 0x72, (surf.height - 1) as u32);
+                if st.lcd.active_handle == a0 {
+                    st.reset_clip_to_magic(cpu, surf.magic_va);
+                    st.sync_active_lcd_cell(cpu);
+                }
+            }
+            (prev, true)
+        }
+        s::GET_WINDOW_SIZE => {
+            let x0 = (a0 as i16) as i32;
+            let y0 = (a1 as i16) as i32;
+            let x1 = (a2 as i16) as i32;
+            let y1 = (a3 as i16) as i32;
+            let w = (x1 - x0).abs() as u32 + 1;
+            let h = (y1 - y0).abs() as u32 + 1;
+            (w * h * 4 + LCD_MAGIC_SIZE, true)
+        }
+        s::SET_CURRENT_VIDEO_DEVICE => {
+            let dev = a0 as i32;
+            (if dev == 0 || dev == -1 { 0 } else { u32::MAX }, true)
+        }
+        s::SET_SUPPORT_DOUBLE_LCD => {
+            let flag = a0 as i32;
+            st.lcd.support_double_lcd = flag;
+            (if flag == -1 { 0 } else { u32::MAX }, true)
+        }
+        s::GET_MAX_SCR_X => ((LCD_WIDTH - 1) as u32, true),
+        s::GET_MAX_SCR_Y => ((LCD_HEIGHT - 1) as u32, true),
+        s::SET_TRANSPARENT_COLOR => {
+            let prev = st.lcd.transparent_color;
+            st.lcd.transparent_color = a0;
+            (prev, true)
+        }
+        s::GET_TRANSPARENT_COLOR => (st.lcd.transparent_color, true),
+        s::RGB_SET_BK_COLOR => {
+            let prev = st.lcd.bk_color;
+            st.lcd.bk_color = a0;
+            (prev, true)
+        }
+        s::RGB_SET_COLOR => {
+            let prev = st.lcd.fg_color;
+            st.lcd.fg_color = a0;
+            (prev, true)
+        }
+        s::RGB_GET_BK_COLOR => (st.lcd.bk_color, true),
+        s::RGB_GET_COLOR => (st.lcd.fg_color, true),
+        s::SET_DRAW_AREA => {
+            let left = a0 as i32;
+            let top = a1 as i32;
+            let mut right = a2 as i32;
+            let mut bottom = a3 as i32;
+            if left < 0 || top < 0 {
+                return (0, true);
+            }
+            let (max_w, max_h) = match st.active_surface(cpu) {
+                Some(surf) => (surf.width - 1, surf.height - 1),
+                None => ((LCD_WIDTH - 1) as i32, (LCD_HEIGHT - 1) as i32),
+            };
+            if right > max_w {
+                right = max_w;
+            }
+            if bottom > max_h {
+                bottom = max_h;
+            }
+            if right >= left && bottom >= top {
+                st.lcd.clip_left = left as i16;
+                st.lcd.clip_top = top as i16;
+                st.lcd.clip_right = right as i16;
+                st.lcd.clip_bottom = bottom as i16;
+            }
+            (0, true)
+        }
+        s::GET_DRAW_AREA => {
+            if a0 != 0 {
+                cpu.bus.write16(a0, (st.lcd.clip_left as u16) as u32);
+            }
+            if a1 != 0 {
+                cpu.bus.write16(a1, (st.lcd.clip_top as u16) as u32);
+            }
+            if a2 != 0 {
+                cpu.bus.write16(a2, (st.lcd.clip_right as u16) as u32);
+            }
+            if a3 != 0 {
+                cpu.bus.write16(a3, (st.lcd.clip_bottom as u16) as u32);
+            }
+            (0, true)
+        }
+        s::GET_PIXEL => {
+            let x = (a0 as i16) as i32;
+            let y = (a1 as i16) as i32;
+            let Some(surf) = st.active_surface(cpu) else {
+                return (0, true);
+            };
+            if x < 0 || x >= surf.width || y < 0 || y >= surf.height {
+                return (0, true);
+            }
+            let off = (surf.pixels_va - cpu.bus.base) as usize
+                + (y as usize) * (surf.stride_bytes as usize)
+                + (x as usize) * 4;
+            let ram = &cpu.bus.ram;
+            let px = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+            (px & 0x00ff_ffff, true)
+        }
+        s::SET_PIXEL => {
+            let x = (a0 as i16) as i32;
+            let y = (a1 as i16) as i32;
+            let out = 0xff00_0000 | (a2 & 0x00ff_ffff);
+            if let Some(surf) = st.active_surface(cpu) {
+                if x >= (st.lcd.clip_left as i32)
+                    && x <= (st.lcd.clip_right as i32)
+                    && y >= (st.lcd.clip_top as i32)
+                    && y <= (st.lcd.clip_bottom as i32)
+                    && x >= 0
+                    && x < surf.width
+                    && y >= 0
+                    && y < surf.height
+                {
+                    let off = (surf.pixels_va - cpu.bus.base) as usize
+                        + (y as usize) * (surf.stride_bytes as usize)
+                        + (x as usize) * 4;
+                    cpu.bus.ram[off..off + 4].copy_from_slice(&out.to_le_bytes());
+                }
+            }
+            (out, true)
+        }
+        s::CLEAR_SCREEN => {
+            if let Some(surf) = st.active_surface(cpu) {
+                let color = if (a0 as i32) == 0 { st.lcd.bk_color } else { st.lcd.fg_color };
+                let lcd_copy = st.lcd.clone();
+                lcd_fill_rect(
+                    cpu,
+                    &lcd_copy,
+                    surf,
+                    lcd_copy.clip_left as i32,
+                    lcd_copy.clip_top as i32,
+                    lcd_copy.clip_right as i32,
+                    lcd_copy.clip_bottom as i32,
+                    color,
+                );
+            }
+            (0, true)
+        }
+        s::CLEAR_SET_AREA => {
+            let use_fg = arg(cpu, sp, 4) as i32;
+            if let Some(surf) = st.active_surface(cpu) {
+                let color = if use_fg == 0 { st.lcd.bk_color } else { st.lcd.fg_color };
+                let lcd_copy = st.lcd.clone();
+                lcd_fill_rect(
+                    cpu,
+                    &lcd_copy,
+                    surf,
+                    (a0 as i16) as i32,
+                    (a1 as i16) as i32,
+                    (a2 as i16) as i32,
+                    (a3 as i16) as i32,
+                    color,
+                );
+            }
+            (0, true)
+        }
+        s::FILL_RECT => {
+            let color = arg(cpu, sp, 4);
+            if let Some(surf) = st.active_surface(cpu) {
+                let lcd_copy = st.lcd.clone();
+                lcd_fill_rect(
+                    cpu,
+                    &lcd_copy,
+                    surf,
+                    (a0 as i16) as i32,
+                    (a1 as i16) as i32,
+                    (a2 as i16) as i32,
+                    (a3 as i16) as i32,
+                    color,
+                );
+            }
+            (0, true)
+        }
+        s::FILLRECT_RAW => {
+            let y1 = (arg(cpu, sp, 4) as i16) as i32;
+            let color = arg(cpu, sp, 5);
+            let target_surf = if a0 != 0 {
+                st.ensure_lcd(cpu);
+                st.resolve_surface(cpu, a0)
+            } else {
+                st.active_surface(cpu)
+            };
+            if let Some(surf) = target_surf {
+                let lcd_copy = st.lcd.clone();
+                lcd_fill_rect(
+                    cpu,
+                    &lcd_copy,
+                    surf,
+                    (a1 as i16) as i32,
+                    (a2 as i16) as i32,
+                    (a3 as i16) as i32,
+                    y1,
+                    color,
+                );
+            }
+            (0, true)
+        }
+        s::BIT_BLT => {
+            if !st.ensure_lcd(cpu) {
+                return (0, true);
+            }
+            let dx = (a1 as i16) as i32;
+            let dy = (a2 as i16) as i32;
+            let w = (a3 as i16) as i32;
+            let h = (arg(cpu, sp, 4) as i16) as i32;
+            let src_vp = arg(cpu, sp, 5);
+            let sx = (arg(cpu, sp, 6) as i16) as i32;
+            let sy = (arg(cpu, sp, 7) as i16) as i32;
+            let rop = arg(cpu, sp, 8) as i32;
+            if let (Some(dst), Some(src)) = (
+                st.resolve_surface(cpu, a0),
+                st.resolve_surface(cpu, src_vp),
+            ) {
+                lcd_blit_surface(cpu, st.lcd.transparent_color, dst, dx, dy, w, h, src, sx, sy, rop);
+            }
+            (0, true)
+        }
 
         // ---- timers -------------------------------------------------------
         s::SET_TIMER1_HANDLER => {
@@ -2827,6 +3867,41 @@ pub fn state(number: u32) -> ServiceState {
         s::LCD_ON => Ported { reference: "refs/primeshim/src/syscall_stubs.c:47 (weak return 0; we also remember the state)" },
         s::LCD_OFF => Ported { reference: "refs/primeshim/src/syscall_stubs.c:48 (weak return 0; we also remember the state)" },
         s::CHECK_LCD_ON => Invented { reference: "refs/primeshim/src/syscall_stubs.c:49 (weak return 0; we answer the remembered on/off state)" },
+
+        // ---- P3 LCD panes & GDI pixel path (docs/evidence/2026-12-06-p3-lcd-research-notes.md)
+        s::GET_ACTIVE_LCD => Derived { evidence: "firmware/armfir-2025-15270.elf@0x306056b0-0x306056e8 (sha256 33d4c0f9f94180b03c1327e8c5668e7fe0dd14cce8a2daa859db7e9f426335f5: dereferences *r0 then reads window1_bufferstart at +0x10, x_res at +0x02, y_res at +0x04; matches refs/primeshim/src/platform/lcd_pc.c:196-202 and refs/primeu2/PrimU/LCD.cpp:187-197)" },
+        s::GET_REAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1965-1969" },
+        s::SET_REAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1971-1978" },
+        s::SET_ACTIVE_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1980-1997" },
+        s::CREATE_VIRTUAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1999-2051 (single contiguous GuestLCD + LCD_MAGIC + stride*h + stride block)" },
+        s::DELETE_VIRTUAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2053-2073" },
+        s::SET_TO_REAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2075-2097" },
+        s::SET_TO_VIRTUAL_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2099-2128" },
+        s::CREATE_COMPATIBLE_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2130-2160" },
+        s::DELETE_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2162-2182" },
+        s::SELECT_LCD_OBJECT => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2252-2256" },
+        s::DELETE_LCD_OBJECT => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2258-2260" },
+        s::SET_DC_OBJECT => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2184-2250" },
+        s::GET_WINDOW_SIZE => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2300-2308" },
+        s::SET_CURRENT_VIDEO_DEVICE => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2262-2269" },
+        s::SET_SUPPORT_DOUBLE_LCD => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2271-2276" },
+        s::GET_MAX_SCR_X => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2310" },
+        s::GET_MAX_SCR_Y => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2312" },
+        s::SET_TRANSPARENT_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1365-1370" },
+        s::GET_TRANSPARENT_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1372-1375" },
+        s::RGB_SET_BK_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1341-1346" },
+        s::RGB_SET_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1348-1353" },
+        s::RGB_GET_BK_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1355-1358" },
+        s::RGB_GET_COLOR => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1360-1363" },
+        s::SET_DRAW_AREA => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1418-1440" },
+        s::GET_DRAW_AREA => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1442-1453" },
+        s::GET_PIXEL => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1459-1467" },
+        s::SET_PIXEL => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1469-1477" },
+        s::CLEAR_SCREEN => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1715-1722 (and refs/primeshim/src/platform/lcd_pc.c:191-194)" },
+        s::CLEAR_SET_AREA => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1724-1734" },
+        s::FILL_RECT => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1503-1511" },
+        s::FILLRECT_RAW => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:1513-1536" },
+        s::BIT_BLT => Ported { reference: "refs/primeu2/PrimU/svc_gdi.cpp:2278-2298" },
 
         // ---- timers
         s::SET_TIMER1_HANDLER => Ported { reference: "refs/primeshim/src/syscall_stubs.c:52 (weak return 0; we also remember the handler)" },
