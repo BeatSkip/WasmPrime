@@ -1005,6 +1005,38 @@ fn plain_arm_branch_stays_in_arm_state() {
     assert_eq!(cpu.r[14], 0, "b does not link");
 }
 
+#[test]
+fn arm_swp_atomically_exchanges_word_including_rd_equals_rm() {
+    // Exact firmware encoding at 0x3072da34 (`swp r2, r1, [r0]` = 0xe100_2091)
+    // plus Rd == Rm (`swp r1, r1, [r0]` = 0xe100_1091) where the loaded value
+    // must win over the stored value.
+    let mut cpu = arm(&[0xe100_2091, 0xe100_1091]);
+    let slot = BASE + 0x100;
+    cpu.bus.write32(slot, 0xdead_beef);
+    cpu.r[0] = slot;
+    cpu.r[1] = 1;
+    run(&mut cpu, 1);
+    assert_eq!(cpu.r[2], 0xdead_beef);
+    assert_eq!(cpu.bus.read32(slot), 1);
+
+    cpu.r[1] = 0xcafe_babe;
+    run(&mut cpu, 1);
+    assert_eq!(cpu.r[1], 1, "Rd == Rm receives the old memory value");
+    assert_eq!(cpu.bus.read32(slot), 0xcafe_babe, "memory receives the incoming Rm");
+}
+
+#[test]
+fn arm_swpb_exchanges_single_byte_without_disturbing_neighbors() {
+    let mut cpu = arm(&[0xe140_2091]); // swpb r2, r1, [r0]
+    let slot = BASE + 0x100;
+    cpu.bus.write32(slot, 0x1122_3344);
+    cpu.r[0] = slot + 1;
+    cpu.r[1] = 0x0000_01aa;
+    run(&mut cpu, 1);
+    assert_eq!(cpu.r[2], 0x33, "SWPB zero-extends the replaced byte");
+    assert_eq!(cpu.bus.read32(slot), 0x1122_aa44, "adjacent bytes stay untouched");
+}
+
 // ---- fault contract ---------------------------------------------------------
 
 #[test]
