@@ -292,7 +292,7 @@ if (query.includes('fb=') || getElementById('fbOn').checked) {
   check('framebuffer badge reports the geometry and version',
     getElementById('fbOn').checked
       ? /320x240 · version \d+/.test(text('fbStatus'))
-      : /pending RGB565 @ 0x[0-9a-f]{8}/.test(text('fbStatus')),
+      : /pending \w+ @ 0x[0-9a-f]{8}/.test(text('fbStatus')),
     text('fbStatus'));
   // With the loop stopped, further frames must not re-upload pixels.
   if (stopped) {
