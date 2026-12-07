@@ -31,13 +31,15 @@ instructions (the display-init path runs first: the firmware arms it at step
 suppressed), and the P2 event-wait block is gone — the display path unlocked
 the boot past it, and the run now ends inside a bounded fill loop: drawing,
 not stuck. Measured strict (no `--lenient`), bare boot, on 2026-12-06 with the
-command below: 2,146 service calls across 40 distinct services — busiest
+command below: 2,150 service calls across 40 distinct services — busiest
 `InterruptDone` at 34% (the timer ISR, which the display path keeps fed),
-`OSCreateThread` reached — gate line 40 reached / 9 unimplemented / 22 ported
+`OSCreateThread` reached — gate line 40 reached / 7 unimplemented / 24 ported
 / 8 invented / **1 derived** (`GetActiveLCD`, from the firmware's own deref
-sequence). The full record is `docs/evidence/2026-12-06-p3-display.md`; the
-next wall is input (P4: `GetEvent` and the scheduler), and `docs/` holds the
-design and the plan.
+sequence; `DeviceIoControl` ×5 and `CloseHandle` ×3 answer the `\\?\`
+ARCH/BACK/BAT/FACTORY/USB device table). The full record is
+`docs/evidence/2026-12-06-followups-batch.md` (the P3 close:
+`docs/evidence/2026-12-06-p3-display.md`); the next wall is input (P4:
+`GetEvent` and the scheduler), and `docs/` holds the design and the plan.
 
 ```sh
 cargo build --offline --release          # crates + CLI
