@@ -279,8 +279,21 @@ check('LCD received at least one upload', lcd.uploads > 0, `${lcd.uploads} uploa
 check('LCD canvas is 320x240', lcd.lastWidth === 320 && lcd.lastHeight === 240, `${lcd.lastWidth}x${lcd.lastHeight}`);
 if (query.includes('fb=') || getElementById('fbOn').checked) {
   check('framebuffer badge reports an address', /@ 0x[0-9a-f]{8}/.test(text('fbStatus')), text('fbStatus'));
+  // The badge's two honest states. With the framebuffer enabled the blit
+  // pipeline must report geometry and version — the ELF pane via
+  // `GetActiveLCD`, a pinned raw probe on either container (the boot moves an
+  // out-of-RAM pin into the loaded image's window first). With it merely
+  // configured — an empty `?fb=` never pins one, so the checkbox stays off on
+  // the update image, which faults in its 47-instruction loader before any
+  // display bring-up — the badge honestly stays "pending". Asserting the
+  // geometry contract in that state is what made `--fb --fw=img` fail on every
+  // tree since the check existed
+  // (docs/evidence/2026-12-06-followups-batch.md, ERRATA 7).
   check('framebuffer badge reports the geometry and version',
-    /320x240 · version \d+/.test(text('fbStatus')), text('fbStatus'));
+    getElementById('fbOn').checked
+      ? /320x240 · version \d+/.test(text('fbStatus'))
+      : /pending \w+ @ 0x[0-9a-f]{8}/.test(text('fbStatus')),
+    text('fbStatus'));
   // With the loop stopped, further frames must not re-upload pixels.
   if (stopped) {
     const uploadsBefore = lcd.uploads;

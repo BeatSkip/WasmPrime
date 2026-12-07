@@ -223,11 +223,15 @@ of the status panel's redraw guard: it pauses a demonstrably live machine,
 asserts unchanged status lines produce no upload, then changes the content
 (one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (37 checks, both containers pass): plain
+What `verify.mjs` checks (40 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
 RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
-loader before any service call), timer parity over `prime_ticks` /
+loader before any service call; the census is rebuilt lazily — one rebuild on
+the first query after a `prime_run` — so the check drives the interleaved
+shape: the empty pre-boot census before any run, stable reads across repeated
+queries, and a second run's calls reflected through every reader), timer
+parity over `prime_ticks` /
 `prime_callbacks` / `prime_unmapped_count` / `prime_blocks_*` (the tick count
 is the measured constant for the budget — the firmware arms the timer at
 step 81,808, not at step 0; the delivered-callback count equals the native
@@ -242,38 +246,44 @@ in `index.html`, every referenced asset existing, and the `?elf=` / `?img=` /
 
 Measured on 2026-12-06, node v26.12.1, rustc 1.100.0, wasm32-unknown-unknown
 release build (the freeze-pinned artifact below; the CLI-side record with the
-commands and the census is `docs/evidence/2026-12-06-p2-time-delivery.md`):
+commands and the census is `docs/evidence/2026-12-06-followups-batch.md`):
 
 | measurement | value |
 | --- | --- |
-| `armfir.elf` instruction count | **8,000,000** (verify's 40×200,000-chunk budget), **no fault** — the run ends on the chunk budget, pc `0x30679cb8` |
-| wall detail | none — the last instruction at the budget stop is `ldr r0,[pc,#648]` at `0x30679cb4`; the boot is in the OS's event-wait retry, now polling a timer that ticks |
-| registers at the budget stop | `sp 0x345fef68`, `lr 0x3068d228`, `cpsr 0x600000d3` |
-| timer (the P2 exports) | **98,977 ticks, 607 callbacks delivered / 0 suppressed** at 8M steps (the firmware arms the timer at step 81,808; one delivery per 13,040-step cycle), **1 blocked wait** — the boot's event, 6,113 timeout waits from step 760,425, never set |
+| `armfir.elf` instruction count | **8,000,000** (verify's 40×200,000-chunk budget), **no fault** — the run ends on the chunk budget, pc `0x306aa5a4` |
+| wall detail | none — the last instruction at the budget stop is `bge 0x306aa5a4` at `0x306aa5bc`: the bounded 7-instruction fill loop of the home-screen paint (the P3 display path unblocked the boot past the event wait; it ends drawing, not polling) |
+| registers at the budget stop | `sp 0x345fed58`, `lr 0x30618568`, `cpsr 0x200000d3` |
+| timer (the P2 exports) | **95,136 ticks, 583 callbacks delivered / 0 suppressed** at 8M steps (the firmware arms the timer at step 389,045; one delivery per 13,040-step cycle), **0 blocked waits** — the boot no longer waits on the never-set event |
 | undecoded words | 0 on the ELF baseline (5 on the update image) |
-| `armfir.elf` MMIO | 39,248 reads / 3 writes at 8M steps — the timer-block poll (3 distinct addresses: `0x51000008`, `0x5100003c`, `0x51000040`), all **mapped device traffic now: 0 unmapped addresses** |
+| `armfir.elf` MMIO | 85 reads / 3 writes at 8M steps — the timer block (3 distinct addresses: `0x51000008`, `0x5100003c`, `0x51000040`), all **mapped device traffic: 0 unmapped addresses** |
 | `HPPrime_OS.img` | 47 instructions, `pc=0x8136389c`, 5 skipped words, 0 reads / 1 write, 1 unmapped address (`0xfc07e060`, the loader's device write), 0 timer traffic |
-| throughput | **18.89 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 423.56 ms/boot) |
-| RGB565 320×240 → RGBA blit | **0.535 ms/frame** (~1,870 fps of headroom) |
-| wasm artifact | 220,076 B |
+| throughput | **21.71 MIPS** wasm over 25 boots (8,000,000 instructions/boot, 368.45 ms/boot) |
+| RGB565 320×240 → RGBA blit | **0.520 ms/frame** (~1,924 fps of headroom) |
+| wasm artifact | 228,283 B |
 
 ### Freeze pin
 
 `web/prime_wasm.wasm` is the build of the current tree (ARM `SWP`/`SWPB`, P3
 `LCD_MAGIC` / `GetActiveLCD` + LCD/GDI surface services, `BGRA8888` blit and
-the `prime_lcd_*` exports included), wasm sha256
-`cc6d34e4d7942ffeaab1d9737c108d7c45a1f734db0e0c28d3f6e19029fe4e2a`
-(220,076 B). This is the deliberate post-P3 re-baseline the design's §6
-allows: the previous pins — `78a240cd…` (202,372 B, post-P2), `bbe0860f…`
+the `prime_lcd_*` exports, and the follow-ups batch: `_findclose`, the `\\?\`
+ARCH/BACK/BAT/FACTORY/USB device table, the lazy served census), wasm sha256
+`05088ce769f518ba2fdce348c21f87ad0f508d71cbdca7ff83fc145e0c9b85d9`
+(228,283 B). This is the deliberate post-follow-ups re-baseline the design's
+§6 allows, and it corrects a drift: the previous pin `cc6d34e4…` (220,076 B)
+was the arena workspace's own build hash — no committed tree builds it (the
+P3 adoption tree `ad84a27` builds `abaaeef2…` (221,005 B), the pre-batch base
+`18111f7` builds `6bcb1418…` (221,005 B), and this tree builds the hash
+pinned above), so the pin again names the artifact the recorded tree
+produces. Earlier pins — `78a240cd…` (202,372 B, post-P2), `bbe0860f…`
 (193,789 B, post-P1), `33381e0e…` (171,881 B, P0) and `077e615e…` (the
-pre-P0 `blx r2` wall) — are superseded because the firmware now boots past
+pre-P0 `blx r2` wall) — remain superseded because the firmware now boots past
 `GetActiveLCD` and paints its native 22-colour 320×240 Home screen into
 `window1_bufferstart` (`0x335c230c`).
 
 The new artifact reproduces the native CLI on the ELF target exactly: a
 fresh wasm boot run to 2,000,000 steps delivers **123 callbacks**, the number
 `tests/callback.rs::native_delivery_count_at_two_million` pins in native, and
-`verify.mjs` is **37/37** on both containers (`page-check.mjs` passes in all
+`verify.mjs` is **40/40** on both containers (`page-check.mjs` passes in all
 four variants: default, `--fb`, `--fw=img`, `--fw=img --fb`).
 
 One caveat stays: `prime-core` is being extended in parallel, so the

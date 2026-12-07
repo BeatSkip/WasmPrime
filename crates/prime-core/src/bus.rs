@@ -136,8 +136,13 @@ pub struct Bus {
     pub first_touch: Vec<FirstTouch>,
     pub mmio_reads: u64,
     pub mmio_writes: u64,
-    /// First [`DEVICE_WRITE_LIMIT`] writes to unmapped (device) addresses:
-    /// `(addr, size, pc, value)`. Reads dominate every MMIO list, so writes get their
+    /// The first [`DEVICE_WRITE_LIMIT`] device writes, oldest first:
+    /// `(addr, size, pc, value)`. Since the timer block became a mapped
+    /// device (P2) this is not only unmapped traffic — `note_mmio` records
+    /// every device-addressed write, the timer block's included — and the
+    /// retention is "first N" either way: once the cap is reached, later
+    /// device writes are not recorded (contrast the `recent` ring, which
+    /// drops the oldest). Reads dominate every MMIO list, so writes get their
     /// own log — "did anything reach the LCD?" must be answerable.
     pub device_writes: Vec<(u32, u8, u32, u32)>,
     /// PC of the instruction performing the most recent bus access.

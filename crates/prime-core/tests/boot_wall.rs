@@ -4,7 +4,13 @@
 // step boundaries; and P3 implemented `GetActiveLCD` + the LCD/GDI surface
 // services (`docs/evidence/2026-12-06-p3-lcd-research-notes.md`), unlocking
 // the firmware past the pre-P3 step-760,425 `OSWaitForEvent` error loop so its
-// native GDI bring-up runs and paints the 320x240 Home screen. Later tasks
+// native GDI bring-up runs and paints the 320x240 Home screen; and the
+// follow-ups batch's `\\?\` device table (ARCH/BACK/BAT/FACTORY/USB) answered
+// the boot's three `CreateFile` calls with real device handles, so the five
+// `DeviceIoControl` and three `CloseHandle` calls retire real answers instead
+// of 0 — shifting the boot's later path by +4 retired SVCs at 4M
+// (1,665 -> 1,669), re-pinned deliberately in that batch's Task 5
+// (docs/evidence/2026-12-06-followups-batch.md). Later tasks
 // must not move these numbers silently — when they do, they update this file
 // in the same commit.
 
@@ -20,8 +26,8 @@ fn the_four_million_step_baseline_is_what_the_design_measured() {
     let busiest = report.svc_by_id[0];
     assert_eq!(busiest.0, 0x10037,
         "P3 unlocked the OS past the OSWaitForEvent error loop: lmalloc (0x10037) is the busiest bring-up service at 4M steps");
-    assert_eq!((busiest.1, report.svc_total), (721, 1_665),
-        "721 lmalloc calls out of 1,665 retired SVCs at 4M steps");
+    assert_eq!((busiest.1, report.svc_total), (721, 1_669),
+        "721 lmalloc calls out of 1,669 retired SVCs at 4M steps (the device table's real answers: +4)");
     assert_eq!(calls_of(&report, 0x1000e), 0,
         "OSWaitForEvent (0x1000e) is no longer spun on during bring-up");
     assert_eq!(report.mmio_reads, 49);

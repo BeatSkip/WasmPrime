@@ -827,7 +827,7 @@ fn print_snapshot(soc: &Soc, snap: &FaultSnapshot, title: &str, stop: &StopReaso
 }
 
 /// Which way round the core is confused.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WrongClass {
     /// ARM state, but the words are Thumb-encoded.
     ArmExecutingThumb,
@@ -859,12 +859,156 @@ struct AuditSite {
     actual_thumb: bool,
 }
 
+/// One executed instruction as the classifier sees it: borrowed, so a walk of
+/// ten million steps does not allocate a report site per step (the owned
+/// [`AuditSite`] is built only when something is actually recorded).
+#[derive(Clone, Copy)]
+struct SiteRef<'a> {
+    steps: u64,
+    pc: u32,
+    word: u32,
+    wide: bool,
+    thumb: bool,
+    hint: &'a str,
+}
+
+/// What a step executed, as far as the callback-delivery boundary is concerned.
+///
+/// The boundary sits at [`Soc::step`]'s entry, before any fetch (spec §8.4), so
+/// a step is not always "the instruction the audit decoded":
+///
+/// * `Delivery` — the step stacked a `CallbackFrame` and ran the handler's
+///   first instruction; the decoded instruction did **not** execute;
+/// * `Handler` — an instruction of the handler, under the open frame;
+/// * `Resume` — the step popped the frame and executed the *preempted*
+///   instruction, which is the one classification resumes on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StepKind {
+    Flow,
+    Delivery,
+    Handler,
+    Resume,
+}
+
+impl StepKind {
+    /// A delivery is a legitimate mode-state save/restore — the whole machine,
+    /// cpsr included, is stacked and restored verbatim (spec §8.4) — so the
+    /// instructions it runs are evidence about the *handler's* mode, not about
+    /// the mode the interrupted instruction asked for. Exempting them is what
+    /// removes the P2 false positive; every other kind is classified.
+    fn exempt(self) -> bool {
+        matches!(self, StepKind::Delivery | StepKind::Handler)
+    }
+}
+
+/// The audit's classification core: the wrong-state windows and the counters
+/// they feed.
+///
+/// Split from the walk so the decisions — including the delivery exemption and
+/// its *scope* — are testable against synthetic facts, without a machine.
+#[derive(Default)]
+struct AuditWalk {
+    report: AuditReport,
+    /// The open wrong-state window, if any.
+    wrong: Option<WrongClass>,
+}
+
+impl AuditWalk {
+    /// One instruction is about to execute: count it, and apply the audit's
+    /// standing proofs of a wrong state before the step runs.
+    fn before_step(&mut self, site: SiteRef, kind: StepKind) {
+        self.report.executed += 1;
+        match kind {
+            StepKind::Delivery => {
+                self.report.preemptions += 1;
+                self.report.exempt += 1;
+                return;
+            }
+            StepKind::Handler => {
+                self.report.exempt += 1;
+                return;
+            }
+            StepKind::Flow | StepKind::Resume => {}
+        }
+        // Un-aligned ARM pc is impossible: the code there cannot be ARM. (The
+        // pc is the audit's own masked pc, so the test cannot fire today — kept
+        // exactly as it was, because the delivery fix must change nothing but
+        // the boundary; making it live is a separate decision, recorded in the
+        // batch ledger.)
+        if !site.thumb && site.pc & 3 != 0 && self.wrong != Some(WrongClass::ArmExecutingThumb) {
+            self.wrong = Some(WrongClass::ArmExecutingThumb);
+            self.report.sites.push(AuditSite {
+                steps: site.steps,
+                pc: site.pc,
+                word: site.word,
+                wide: site.wide,
+                thumb: site.thumb,
+                hint: "pc is not 4-byte aligned but the core is in ARM state".into(),
+                expected_thumb: true,
+                actual_thumb: false,
+            });
+        }
+        if let Some(class) = self.wrong {
+            match class {
+                WrongClass::ArmExecutingThumb => self.report.wrong_arm += 1,
+                WrongClass::ThumbExecutingArm => self.report.wrong_thumb += 1,
+            }
+            if self.report.first_wrong.is_none() {
+                self.report.first_wrong = Some((site.steps, site.pc));
+            }
+            self.report.last_wrong = Some((site.steps, site.pc));
+        }
+    }
+
+    /// The step has run: classify the mode it produced against the mode the
+    /// executed instruction's encoding demands (`expected`), if it demands one.
+    fn after_step(
+        &mut self,
+        site: SiteRef,
+        kind: StepKind,
+        expected: Option<bool>,
+        actual: bool,
+        entered_exception: bool,
+    ) {
+        if kind.exempt() {
+            return;
+        }
+        if let Some(expected) = expected {
+            if expected != actual {
+                self.report.mismatches += 1;
+                if self.report.sites.len() < 16 {
+                    self.report.sites.push(AuditSite {
+                        steps: site.steps,
+                        pc: site.pc,
+                        word: site.word,
+                        wide: site.wide,
+                        thumb: site.thumb,
+                        hint: site.hint.to_string(),
+                        expected_thumb: expected,
+                        actual_thumb: actual,
+                    });
+                }
+                self.wrong = Some(WrongClass::of(expected));
+            } else {
+                // The encoding asked for a mode and got it: state is consistent.
+                self.wrong = None;
+            }
+        } else if entered_exception {
+            // Hardware switched mode; trust it until proven otherwise.
+            self.wrong = None;
+        }
+    }
+}
+
 /// Instruction-set audit: how much of the run executed in a state its encoding
 /// did not ask for.
 ///
 /// This is the regression signal for mode-switching fixes: a correct core keeps
-/// it at 0. It walks the machine exactly like [`Soc::run`] (same options, fresh
-/// boot) and classifies every instruction:
+/// it at 0. It walks the machine exactly like [`Soc::run`] as to the options
+/// (same switches, fresh boot — [`Soc::boot`] installs its default init frame
+/// on both paths, soc.rs:459-470), but without the run site's flag-controlled
+/// [`Soc::install_init_frame`] call on top of that frame (the `--no-init-frame`
+/// switch, at its run site) — and classifies every instruction:
 ///
 /// * a branch whose encoding demands a mode the core did not enter starts a
 ///   "wrong state" window;
@@ -873,6 +1017,19 @@ struct AuditSite {
 ///
 /// A pc that is not 4-byte aligned while in ARM state is also treated as proof
 /// of the wrong state, because ARM cannot execute there at all.
+///
+/// **The callback-delivery boundary is exempt.** A timer callback is delivered
+/// at `Soc::step`'s entry, so it preempts the decoded instruction; the handler
+/// then runs in *its own* mode (the firmware's deadline ISR is ARM code,
+/// entered in ARM state by the interworking rule) under a stacked
+/// [`prime_core::soc::CallbackFrame`] that restores the interrupted mode
+/// verbatim on return. The boundary is therefore a legitimate mode-state
+/// save/restore: a delivery neither opens a window nor has its handler's
+/// instructions counted as one
+/// (`docs/evidence/2026-12-06-p2-time-delivery.md`, "One instruction-set-audit
+/// caveat"), and classification resumes on the preempted instruction at the
+/// sentinel return. Only that boundary is exempt — a genuine wrong switch, or
+/// the un-aligned-ARM-pc proof, still opens the window exactly as before.
 fn audit_pass(
     image: &[u8],
     max_steps: u64,
@@ -884,6 +1041,22 @@ fn audit_pass(
     force_thumb: bool,
 ) -> Option<AuditReport> {
     let mut soc = Soc::boot(image).ok()?;
+    audit_prepare(&mut soc, lenient, gates, stack_guard, zero_low, entry, force_thumb);
+    Some(audit_walk(&mut soc, max_steps))
+}
+
+/// Configure a freshly booted machine exactly like the run the audit mirrors
+/// (`Soc::run`'s options): the audit must walk the *same* machine, so every
+/// switch the run honours is set here and nowhere else.
+fn audit_prepare(
+    soc: &mut Soc,
+    lenient: bool,
+    gates: bool,
+    stack_guard: bool,
+    zero_low: bool,
+    entry: Option<u32>,
+    force_thumb: bool,
+) {
     soc.cpu.lenient = lenient;
     soc.besta_gates = gates;
     soc.stack_guard = stack_guard;
@@ -895,79 +1068,104 @@ fn audit_pass(
     if force_thumb {
         soc.cpu.cpsr |= 1 << 5;
     }
+}
 
-    let mut report = AuditReport::default();
-    let mut wrong: Option<WrongClass> = None;
+/// Walk `max_steps` instructions of an already prepared machine, classifying
+/// each one: the checkable core of the audit, split from the boot so a test can
+/// seed a machine state the bare boot only reaches by chance (a callback
+/// delivery landing on a mode-switching instruction) and read the finished
+/// machine back.
+fn audit_walk(soc: &mut Soc, max_steps: u64) -> AuditReport {
+    let mut walk = AuditWalk::default();
     let mut steps = 0u64;
     while steps < max_steps {
         let thumb = soc.cpu.thumb();
         let pc = soc.cpu.r[15] & if thumb { !1u32 } else { !3u32 };
-        let (word, wide) = fetch(&mut soc, pc, thumb);
+        let (word, wide) = fetch(soc, pc, thumb);
         let d = decode(pc, word, wide, thumb, &soc.cpu.r);
         let step_no = soc.cpu.instructions;
 
-        // Un-aligned ARM pc is impossible: the code there cannot be ARM.
-        if !thumb && pc & 3 != 0 && wrong != Some(WrongClass::ArmExecutingThumb) {
-            wrong = Some(WrongClass::ArmExecutingThumb);
-            report.sites.push(AuditSite {
-                steps: step_no,
-                pc,
-                word,
-                wide,
-                thumb,
-                hint: "pc is not 4-byte aligned but the core is in ARM state".into(),
-                expected_thumb: true,
-                actual_thumb: false,
-            });
-        }
-
-        report.executed += 1;
-        if let Some(class) = wrong {
-            match class {
-                WrongClass::ArmExecutingThumb => report.wrong_arm += 1,
-                WrongClass::ThumbExecutingArm => report.wrong_thumb += 1,
-            }
-            if report.first_wrong.is_none() {
-                report.first_wrong = Some((step_no, pc));
-            }
-            report.last_wrong = Some((step_no, pc));
-        }
+        // The delivery boundary is at `Soc::step`'s entry, before any fetch
+        // (spec §8.4). Detect its two entries *before* stepping, because they
+        // decide what this step executes:
+        //
+        //  * a step whose entry pc is the sentinel pops the frame and executes
+        //    the **preempted** instruction — that is the site to classify, not
+        //    the word at the sentinel, so classification resumes exactly where
+        //    the interruption halted the flow;
+        //  * a step that delivers stacks a frame and executes the handler's
+        //    first instruction instead of the decoded one (detected after the
+        //    step, by the frame count).
+        let frames = soc.callback_frames.len();
+        let frame = soc.callback_frames.last().copied();
+        let at_return =
+            frame.is_some() && soc.cpu.r[15] == prime_core::timer::TIMER_CALLBACK_RETURN;
+        let resume = if at_return {
+            frame.map(|f| {
+                let fthumb = f.cpsr & (1 << 5) != 0;
+                let fpc = f.r[15] & if fthumb { !1u32 } else { !3u32 };
+                let (fword, fwide) = fetch(soc, fpc, fthumb);
+                (fpc, fword, fwide, fthumb, decode(fpc, fword, fwide, fthumb, &f.r))
+            })
+        } else {
+            None
+        };
 
         let exception_before = soc.cpu.last_exception;
-        if soc.step().is_err() {
+        let result = soc.step();
+        // Which class of step just ran: a delivery took the decoded
+        // instruction's place; a sentinel entry ran the preempted one; a step
+        // under an open frame is handler code; anything else is the flow.
+        let kind = if soc.callback_frames.len() > frames {
+            StepKind::Delivery
+        } else if at_return {
+            StepKind::Resume
+        } else if !soc.callback_frames.is_empty() {
+            StepKind::Handler
+        } else {
+            StepKind::Flow
+        };
+        let (site, expected) = match &resume {
+            Some((rpc, rword, rwide, rthumb, rd)) => (
+                SiteRef {
+                    steps: step_no,
+                    pc: *rpc,
+                    word: *rword,
+                    wide: *rwide,
+                    thumb: *rthumb,
+                    hint: &rd.hint,
+                },
+                rd.mode_after,
+            ),
+            None => (
+                SiteRef {
+                    steps: step_no,
+                    pc,
+                    word,
+                    wide,
+                    thumb,
+                    hint: &d.hint,
+                },
+                d.mode_after,
+            ),
+        };
+
+        walk.before_step(site, kind);
+        if result.is_err() {
             break;
         }
         steps += 1;
-        let entered_exception = soc.cpu.last_exception != exception_before;
-        if let Some(expected) = d.mode_after {
-            let actual = soc.cpu.thumb();
-            if expected != actual {
-                report.mismatches += 1;
-                if report.sites.len() < 16 {
-                    report.sites.push(AuditSite {
-                        steps: step_no,
-                        pc,
-                        word,
-                        wide,
-                        thumb,
-                        hint: d.hint.clone(),
-                        expected_thumb: expected,
-                        actual_thumb: actual,
-                    });
-                }
-                wrong = Some(WrongClass::of(expected));
-            } else {
-                // The encoding asked for a mode and got it: state is consistent.
-                wrong = None;
-            }
-        } else if entered_exception {
-            // Hardware switched mode; trust it until proven otherwise.
-            wrong = None;
-        }
+        walk.after_step(
+            site,
+            kind,
+            expected,
+            soc.cpu.thumb(),
+            soc.cpu.last_exception != exception_before,
+        );
     }
-    report.ran = steps;
-    report.undecoded = soc.cpu.skipped.len();
-    Some(report)
+    walk.report.ran = steps;
+    walk.report.undecoded = soc.cpu.skipped.len();
+    walk.report
 }
 
 #[derive(Clone, Default)]
@@ -981,6 +1179,12 @@ struct AuditReport {
     wrong_arm: u64,
     wrong_thumb: u64,
     mismatches: u64,
+    /// Steps at which a timer callback was delivered: each one preempted the
+    /// instruction the audit had just decoded.
+    preemptions: u64,
+    /// Instructions executed by a delivered handler (the delivery step's first
+    /// handler instruction included) — exempt from the wrong-state windows.
+    exempt: u64,
     first_wrong: Option<(u64, u32)>,
     last_wrong: Option<(u64, u32)>,
     sites: Vec<AuditSite>,
@@ -993,6 +1197,15 @@ fn print_audit(a: &AuditReport) {
     println!(
         "  undecoded    : {} word(s) skipped by lenient mode (data executed as code / missing encodings)",
         a.undecoded
+    );
+    println!(
+        "  preemptions  : {} callback delivery(ies) preempted the decoded instruction",
+        a.preemptions
+    );
+    println!(
+        "                 ({} handler instruction(s) exempt — a delivery is a mode-state\n\
+         \x20                save/restore, never a wrong-state window)",
+        a.exempt
     );
     if wrong == 0 {
         println!("  wrong state  : 0 — every instruction executed in the state its encoder intended");
@@ -2524,5 +2737,359 @@ mod tests {
         // Same budget, or an unrecorded one: nothing to say.
         assert_eq!(feed_budget(Some(500_000), 500_000, 2_000_000), (500_000, None));
         assert_eq!(feed_budget(Some(1000), 0, 2_000_000), (1000, None));
+    }
+
+    // ---- Task 3: the audit's callback-delivery boundary --------------------
+    //
+    // The instruction-set audit classified "state after the step" against "mode
+    // the decoded instruction demanded". A timer callback is delivered at
+    // `Soc::step`'s **entry** (`docs/evidence/2026-12-06-p2-time-delivery.md`,
+    // "One instruction-set-audit caveat"): a delivery preempted a Thumb `blx`
+    // at step 746,848, the ISR entered ARM state at `0x306073d0`, and the audit
+    // read the ISR's own ~100 ARM instructions as a wrong-state window
+    // (`arm-executing-thumb=101`). The delivery boundary is a legitimate
+    // mode-state save/restore, so the walk must not classify it — while a
+    // genuine wrong switch still opens the window.
+    //
+    // The tests below drive that boundary deterministically with the
+    // `tests/callback.rs` machinery (arm the timer with reload 1 at 80
+    // steps/tick: the cycle completes during step 160, so step 161's entry
+    // delivers) and then hand the prepared machine to [`audit_walk`] with the
+    // interrupted flow parked on a Thumb `blx`.
+
+    /// Serialises the tests that seed the service layer: the timer handler and
+    /// its irq mask are process-global (`prime_core::svc`), so two boots must
+    /// not interleave.
+    static AUDIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `SDKLIB_InterruptInitialize` = 0x1001e (`refs/primeshim/tools/interruptmap.txt:31`).
+    const INTERRUPT_INITIALIZE: u32 = 0x1001e;
+
+    /// The firmware fixture every prime-core test boots; absent → skip-print.
+    fn firmware_image() -> Option<Vec<u8>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../firmware/armfir-2025-15270.elf");
+        match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                eprintln!("skipping: cannot read {}: {err}", path.display());
+                None
+            }
+        }
+    }
+
+    /// DRAM scratch, the prime-core tests' layout (`tests/support/mod.rs`):
+    /// `base + 0x8000 + 0x40 * slot`. The slots sit inside the loaded image, so
+    /// the audit's own `fetch` decodes what a test writes there.
+    fn scratch(soc: &Soc, slot: u32) -> u32 {
+        soc.cpu.bus.base + 0x8000 + 0x40 * slot
+    }
+
+    /// Read a guest word through the DRAM vec (the callback tests' `peek32`):
+    /// reading back what the guest wrote must not create device traffic.
+    fn peek32(soc: &Soc, addr: u32) -> u32 {
+        let off = (addr - soc.cpu.bus.base) as usize;
+        let b = &soc.cpu.bus.ram[off..off + 4];
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// Read a guest halfword through the DRAM vec (the `peek32` sibling), for
+    /// the Thumb words a test writes.
+    fn peek16(soc: &Soc, addr: u32) -> u32 {
+        let off = (addr - soc.cpu.bus.base) as usize;
+        let b = &soc.cpu.bus.ram[off..off + 2];
+        u32::from(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    /// Call service `number` through `svc::dispatch` with `r0..r3` set (the
+    /// prime-core tests' `call`: pc 0 is below the dispatcher's veneer guard, so
+    /// the caller keeps control of the machine).
+    fn call(soc: &mut Soc, number: u32, args: [u32; 4]) -> u32 {
+        soc.cpu.r[0] = args[0];
+        soc.cpu.r[1] = args[1];
+        soc.cpu.r[2] = args[2];
+        soc.cpu.r[3] = args[3];
+        soc.cpu.r[13] = scratch(soc, 15);
+        prime_core::svc::dispatch(&mut soc.cpu, 0, number)
+    }
+
+    /// Write the ARM handler stub `*marker = 1 ; return through lr`
+    /// (`tests/callback.rs`'s `write_stub`, verbatim):
+    ///
+    /// ```text
+    /// e59f0008  ldr r0,[pc,#8]
+    /// e3a01001  mov r1,#1
+    /// e5801000  str r1,[r0]
+    /// e1a0f00e  mov pc,lr        ; -> TIMER_CALLBACK_RETURN
+    /// <marker address>
+    /// ```
+    fn write_arm_stub(soc: &mut Soc, slot: u32, marker_slot: u32) -> u32 {
+        let stub = scratch(soc, slot);
+        let marker = scratch(soc, marker_slot);
+        for (i, word) in [
+            0xe59f_0008u32,
+            0xe3a0_1001,
+            0xe580_1000,
+            0xe1a0_f00e,
+            marker,
+        ]
+        .iter()
+        .enumerate()
+        {
+            soc.cpu.bus.write32(stub + 4 * i as u32, *word);
+        }
+        stub
+    }
+
+    /// Write the Thumb stub `*r0 = 1 ; spin` — the interruption's own flow, so
+    /// a written marker proves the preempted instruction resumed and ran:
+    ///
+    /// ```text
+    /// 2201  movs r2,#1
+    /// 6002  str  r2,[r0]
+    /// e7fe  b    .
+    /// ```
+    fn write_thumb_marker_stub(soc: &mut Soc, slot: u32) -> u32 {
+        let stub = scratch(soc, slot);
+        for (i, hw) in [0x2201u32, 0x6002, 0xe7fe].iter().enumerate() {
+            soc.cpu.bus.write16(stub + 2 * i as u32, *hw);
+        }
+        stub
+    }
+
+    /// Register the timer's irq without moving the boot: the direct call
+    /// clobbers the guest registers (`sp` included), so the machine is saved
+    /// around it (`tests/callback.rs`'s `register_handler`).
+    fn register_timer_handler(soc: &mut Soc, handler: u32) {
+        let saved_r = soc.cpu.r;
+        let saved_cpsr = soc.cpu.cpsr;
+        let ret = call(
+            soc,
+            INTERRUPT_INITIALIZE,
+            [prime_core::timer::TIMER_IRQ, 0, handler, 0],
+        );
+        assert_eq!(ret, 1, "InterruptInitialize answers true (refs/primeshim/src/timer.c:175)");
+        soc.cpu.r = saved_r;
+        soc.cpu.cpsr = saved_cpsr;
+    }
+
+    /// Arm timer4 with `reload`, auto-reload on — the firmware's own two-TCON
+    /// write sequence (`tests/callback.rs`'s `arm`).
+    fn arm_timer(soc: &mut Soc, reload: u32) {
+        use prime_core::timer::{
+            BASE, TCON, TCON_AUTO_RELOAD, TCON_MANUAL_UPDATE, TCON_START, TCNTB4,
+        };
+        soc.cpu.bus.write32(BASE + TCNTB4, reload);
+        soc.cpu.bus.write32(BASE + TCON, TCON_AUTO_RELOAD | TCON_MANUAL_UPDATE);
+        soc.cpu.bus.write32(BASE + TCON, TCON_AUTO_RELOAD | TCON_START);
+    }
+
+    /// What the delivery test seeds and then reads back.
+    struct Delivery {
+        /// Address of the preempted `blx r4`.
+        blx: u32,
+        /// The handler's marker (written by the ARM ISR).
+        isr_marker: u32,
+        /// The interrupted flow's marker (written by the Thumb target the
+        /// `blx` branches to, so it proves the preempted instruction resumed).
+        flow_marker: u32,
+    }
+
+    /// Prepare a machine whose very next step is a callback delivery that
+    /// preempts a mode-switching instruction.
+    ///
+    /// * the timer is armed with reload 1 at 80 steps/tick and runs 160 steps:
+    ///   the cycle completes during step 160, so step 161's **entry** delivers
+    ///   (the pinned boundary arithmetic of `tests/callback.rs`);
+    /// * the irq is enabled and an ARM handler registered, so the delivery
+    ///   really happens (and enters ARM state, as the firmware's even handler
+    ///   does);
+    /// * the interrupted flow is parked on a Thumb `blx r4` whose target is odd
+    ///   — the encoding *demands* Thumb, which is exactly the P2 false positive
+    ///   (`0x47a0` at pc `0x307fb356`).
+    fn seed_delivery_on_a_thumb_blx(soc: &mut Soc) -> Delivery {
+        soc.cpu.bus.timer.set_steps_per_tick(80);
+        let blx = scratch(soc, 2);
+        soc.cpu.bus.write16(blx, 0x47a0); // blx r4
+        let target = write_thumb_marker_stub(soc, 4);
+        let flow_marker = scratch(soc, 5);
+        let isr_marker = scratch(soc, 6);
+        let isr = write_arm_stub(soc, 3, 6);
+        register_timer_handler(soc, isr);
+        arm_timer(soc, 1);
+        let report = soc.run(160);
+        assert_eq!(report.steps, 160, "the armed timer does not move the boot");
+        assert_eq!(report.callbacks, 0, "the delivering boundary is step 161");
+        assert_eq!(soc.timer_pending, 1, "one completed cycle is due");
+        // Park the interrupted flow on the blx, target odd -> Thumb.
+        soc.cpu.r[0] = flow_marker;
+        soc.cpu.r[4] = target | 1;
+        soc.cpu.r[15] = blx;
+        soc.cpu.cpsr |= 1 << 5;
+        Delivery { blx, isr_marker, flow_marker }
+    }
+
+    #[test]
+    fn a_delivery_preempting_a_mode_switch_opens_no_wrong_state_window() {
+        let _guard = AUDIT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        prime_core::svc::reset();
+        let Some(image) = firmware_image() else { return };
+        let mut soc = Soc::boot(&image).expect("the fixture boots");
+        audit_prepare(&mut soc, false, true, true, false, None, false);
+        let delivery = seed_delivery_on_a_thumb_blx(&mut soc);
+        assert_eq!(soc.cpu.r[15], delivery.blx, "the flow is parked on the blx");
+        assert_eq!(
+            peek16(&soc, delivery.blx),
+            0x47a0,
+            "the parked instruction is a Thumb blx r4"
+        );
+
+        let report = audit_walk(&mut soc, 24);
+        eprintln!(
+            "audit: executed={} mismatches={} wrong_arm={} wrong_thumb={} sites={:?}",
+            report.executed,
+            report.mismatches,
+            report.wrong_arm,
+            report.wrong_thumb,
+            report
+                .sites
+                .iter()
+                .map(|s| (s.steps, s.pc, s.hint.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        // The delivery ran and returned: the handler wrote its marker, the
+        // preempted blx resumed and ran *its* target, and no frame is left.
+        assert_eq!(peek32(&soc, delivery.isr_marker), 1, "the ISR ran");
+        assert_eq!(peek32(&soc, delivery.flow_marker), 1, "the preempted blx resumed");
+        assert!(soc.callback_frames.is_empty(), "the delivery returned");
+        assert_eq!(report.ran, 24, "the walk ran to its budget");
+
+        // The contract: the boundary is a legitimate mode-state save/restore,
+        // so it never becomes a wrong-state window.
+        assert_eq!(
+            report.mismatches, 0,
+            "a delivery preempting a decode is not a bad mode switch (sites: {:?})",
+            report.sites.iter().map(|s| (s.steps, s.pc)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            report.wrong_arm + report.wrong_thumb,
+            0,
+            "the ISR's ARM instructions are not a wrong-state window"
+        );
+        assert_eq!(report.preemptions, 1, "the walk *saw* the delivery");
+        assert!(
+            report.exempt >= 4,
+            "the handler's own instructions are counted as exempt, not wrong: {}",
+            report.exempt
+        );
+        assert!(
+            report.sites.is_empty(),
+            "nothing was recorded as a wrong-state site: {:?}",
+            report.sites.iter().map(|s| (s.steps, s.pc)).collect::<Vec<_>>()
+        );
+    }
+
+    /// Two identically prepared machines, one run and one audited: the audit
+    /// must see *every* delivery the run reports, or its exemption would be
+    /// blind in the other direction (a delivery it misses would keep counting
+    /// the handler's instructions as wrong state).
+    #[test]
+    fn the_walk_sees_every_delivery_the_run_reports() {
+        let _guard = AUDIT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(image) = firmware_image() else { return };
+        prime_core::svc::reset();
+        let mut run_soc = Soc::boot(&image).expect("the fixture boots");
+        audit_prepare(&mut run_soc, false, true, true, false, None, false);
+        let run = run_soc.run(500_000);
+        prime_core::svc::reset();
+        let mut audit_soc = Soc::boot(&image).expect("the fixture boots");
+        audit_prepare(&mut audit_soc, false, true, true, false, None, false);
+        let audit = audit_walk(&mut audit_soc, 500_000);
+        eprintln!(
+            "run: steps={} callbacks={} | audit: executed={} preemptions={} exempt={}",
+            run.steps, run.callbacks, audit.executed, audit.preemptions, audit.exempt
+        );
+        assert_eq!(audit.executed, run.steps, "same machine, same step count");
+        assert_eq!(
+            audit.preemptions, run.callbacks,
+            "the walk counts the deliveries the machine performed"
+        );
+    }
+
+    /// A synthetic audit site: a Thumb `blx r4` whose target is odd, i.e. the
+    /// encoding demands Thumb — the P2 caveat's word (`0x47a0` at `0x307fb356`).
+    fn blx_site(steps: u64) -> SiteRef<'static> {
+        SiteRef {
+            steps,
+            pc: 0x307f_b356,
+            word: 0x47a0,
+            wide: false,
+            thumb: true,
+            hint: "blx r4 -> 0x30600075",
+        }
+    }
+
+    #[test]
+    fn a_genuine_mode_switch_mismatch_still_opens_the_window() {
+        let mut walk = AuditWalk::default();
+        // Ordinary code: the encoding demanded Thumb and the core stayed in ARM.
+        walk.before_step(blx_site(10), StepKind::Flow);
+        walk.after_step(blx_site(10), StepKind::Flow, Some(true), false, false);
+        assert_eq!(walk.report.mismatches, 1, "the bad switch is recorded");
+        assert_eq!(walk.wrong, Some(WrongClass::ArmExecutingThumb));
+        assert_eq!(walk.report.sites.len(), 1);
+        assert_eq!(walk.report.sites[0].expected_thumb, true);
+        assert_eq!(walk.report.sites[0].actual_thumb, false);
+        // ... and the instructions that follow it are counted in the window,
+        // exactly as before the delivery boundary was taught.
+        walk.before_step(blx_site(11), StepKind::Flow);
+        assert_eq!(walk.report.wrong_arm, 1);
+        assert_eq!(walk.report.first_wrong, Some((11, 0x307f_b356)));
+        assert_eq!(walk.report.last_wrong, Some((11, 0x307f_b356)));
+    }
+
+    #[test]
+    fn the_delivery_boundary_is_the_only_exemption() {
+        let mut walk = AuditWalk::default();
+        // The delivery step itself: the decoded instruction was preempted and
+        // the handler's first instruction ran instead. Not a bad switch.
+        walk.before_step(blx_site(10), StepKind::Delivery);
+        walk.after_step(blx_site(10), StepKind::Delivery, Some(true), false, false);
+        assert_eq!(walk.report.mismatches, 0);
+        assert_eq!(walk.wrong, None);
+        assert_eq!(walk.report.preemptions, 1);
+        assert_eq!(walk.report.exempt, 1);
+        // The handler's own instructions are exempt: they neither open a
+        // window nor extend one.
+        walk.before_step(blx_site(11), StepKind::Handler);
+        walk.after_step(blx_site(11), StepKind::Handler, Some(true), false, false);
+        assert_eq!(walk.report.mismatches, 0);
+        assert_eq!(walk.report.wrong_arm, 0, "the handler's code is not wrong state");
+        assert_eq!(walk.report.exempt, 2);
+        // The return boundary resumes classification *on the preempted
+        // instruction*: a genuine mismatch there is flagged again.
+        walk.before_step(blx_site(12), StepKind::Resume);
+        walk.after_step(blx_site(12), StepKind::Resume, Some(true), false, false);
+        assert_eq!(walk.report.mismatches, 1, "classification resumes on the preempted instruction");
+        assert_eq!(walk.wrong, Some(WrongClass::ArmExecutingThumb));
+    }
+
+    #[test]
+    fn a_delivery_suspends_an_open_window_without_erasing_it() {
+        // A window opened on ordinary code survives a delivery: the handler's
+        // instructions are not counted, and the flow's instructions are again
+        // as soon as the frame returns.
+        let mut walk = AuditWalk::default();
+        walk.before_step(blx_site(10), StepKind::Flow);
+        walk.after_step(blx_site(10), StepKind::Flow, Some(true), false, false);
+        assert_eq!(walk.wrong, Some(WrongClass::ArmExecutingThumb));
+        walk.before_step(blx_site(11), StepKind::Delivery);
+        walk.after_step(blx_site(11), StepKind::Delivery, Some(true), false, false);
+        assert_eq!(walk.wrong, Some(WrongClass::ArmExecutingThumb), "the window stays open");
+        walk.before_step(blx_site(12), StepKind::Handler);
+        assert_eq!(walk.report.wrong_arm, 0, "the handler step is not counted");
+        walk.before_step(blx_site(13), StepKind::Resume);
+        assert_eq!(walk.report.wrong_arm, 1, "the resumed flow is counted again");
     }
 }

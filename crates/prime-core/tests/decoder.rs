@@ -14,7 +14,6 @@ const BASE: u32 = 0x8000_0000;
 const RAM_BYTES: usize = 0x1_0000;
 
 const FLAG_T: u32 = 1 << 5;
-const FLAG_F: u32 = 1 << 6;
 const FLAG_I: u32 = 1 << 7;
 const FLAG_N: u32 = 1 << 31;
 const FLAG_Z: u32 = 1 << 30;
