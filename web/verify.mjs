@@ -22,6 +22,7 @@ import {
   firmwareFromQuery,
   hex32,
   instantiateWasm,
+  u32,
 } from './machine.js';
 import { DECODER_TESTS, decodeInstruction } from './disasm.js';
 
@@ -205,6 +206,78 @@ async function main() {
     elfTarget
       ? `${blocksCount} block(s) — P3 GetActiveLCD unlocked the boot past the pre-display step-760,425 OSWaitForEvent error loop`
       : `${blocksCount} block(s) — the loader faults before any wait`);
+
+  // ---------------------------------------------------------------- census laziness
+  // The served census rebuilds lazily: prime_run marks it stale and the first
+  // prime_hle_* query after the run rebuilds it once, so later queries serve
+  // the cached rows. The ABI contract is identical data, only the timing moves
+  // — so this section drives the interleaved shape on a fresh boot: query
+  // once, query twice, run again, query again. A broken lazy rebuild serves
+  // either the previous run's rows (stale) or, after a re-load, the previous
+  // boot's rows (the core's per-boot accounting holds them until this
+  // machine's first service call) — and both must fail here.
+  say('');
+  const censusRows = () => {
+    const rows = [];
+    for (let i = 0; i < 742; i += 1) { // the SDKLIB table size: the census's hard bound
+      const number = u32(machine.ex.prime_hle_number(i));
+      if (number === 0) break; // the ABI's out-of-range sentinel (real numbers are >= 0x10000)
+      rows.push({ number, state: machine.ex.prime_hle_state(i), count: machine.ex.prime_hle_count(i) });
+    }
+    return rows;
+  };
+  const censusKey = (rows) => rows.map((r) => `${r.number}:${r.state}:${r.count}`).join(',');
+  const censusTotalCalls = (rows) => rows.reduce((sum, r) => sum + r.count, 0);
+  {
+    machine.loadImage(fw.bytes, firmwareName);
+    machine.setLenient(true);
+    // Before any run the served census is the pre-boot one: empty. A rebuild
+    // here would serve the previous boot's rows (they are still in the
+    // core's per-boot accounting until this machine's first dispatch), so
+    // the load must clear the served copy, not just mark it.
+    const preBootRows = machine.ex.prime_hle_rows();
+    const preBootFirst = {
+      number: u32(machine.ex.prime_hle_number(0)),
+      state: machine.ex.prime_hle_state(0),
+      count: machine.ex.prime_hle_count(0),
+    };
+    check('hle census before any run serves the pre-boot (empty) census',
+      preBootRows === 0 && preBootFirst.number === 0 && preBootFirst.state === 4 && preBootFirst.count === 0,
+      `${preBootRows} row(s) after a load — an out-of-range row reads number 0, state 4 (Unreached), count 0`);
+
+    machine.ex.prime_run(200_000);
+    // Read through the row readers first, then ask prime_hle_rows(): every
+    // reader must agree on one rebuild, and the count must match what the
+    // readers discovered without it.
+    const once = censusRows();
+    const rowsAfterOnce = machine.ex.prime_hle_rows();
+    const twice = censusRows();
+    check('hle census reads are stable across repeated queries after a run',
+      rowsAfterOnce === once.length && censusKey(once) === censusKey(twice),
+      `${once.length} row(s) read twice, then rows() = ${rowsAfterOnce} — the cached rows, no rebuild drift`);
+
+    machine.ex.prime_run(200_000);
+    // Again readers first: after the second run the served census must
+    // reflect that run — new rows may appear, counts only grow, and no row
+    // may go backwards. A stale path serves the first run's rows verbatim.
+    const afterSecondRun = censusRows();
+    const rowsAfterSecondRun = machine.ex.prime_hle_rows();
+    const firstRunCounts = new Map(once.map((r) => [r.number, r.count]));
+    const wentBackwards = afterSecondRun.some((r) => r.count < (firstRunCounts.get(r.number) ?? 0));
+    const grew = censusTotalCalls(afterSecondRun) > censusTotalCalls(once);
+    const statesValid = afterSecondRun.every((r) => r.state >= 0 && r.state <= 3);
+    check('hle census after a second run reflects that run through every reader',
+      elfTarget
+        ? rowsAfterSecondRun === afterSecondRun.length
+          && afterSecondRun.length >= once.length
+          && grew
+          && !wentBackwards
+          && statesValid
+        : rowsAfterSecondRun === 0 && afterSecondRun.length === 0,
+      elfTarget
+        ? `${once.length} -> ${afterSecondRun.length} row(s), ${censusTotalCalls(once)} -> ${censusTotalCalls(afterSecondRun)} calls — the second run's calls are served, no row went backwards, rows() = ${rowsAfterSecondRun}`
+        : `${afterSecondRun.length} row(s) — the loader faults before any service call, so the census stays honestly empty`);
+  }
 
   // Cross-parity with the native CLI — the spec's "ticks and deliveries land
   // on the same step in native and wasm": the native run pins N = 123

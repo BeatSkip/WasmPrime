@@ -30,10 +30,11 @@
 //!
 //! Service census (`prime_hle_rows/number/state/count`): every SDKLIB number
 //! the firmware called, its call count and its provenance state (0 Derived,
-//! 1 Ported, 2 Invented, 3 Unimplemented, 4 Unreached). Rebuilt after each
-//! `prime_run` from `prime_core::svc::census()` — the parity gate the plan
-//! counts, exposed to the page the same way `prime_mmio_*` exposes the
-//! peripheral map.
+//! 1 Ported, 2 Invented, 3 Unimplemented, 4 Unreached). `prime_run` marks the
+//! served copy stale and the first `prime_hle_*` query after the run rebuilds
+//! it once from `prime_core::svc::census()`; before any run the served census
+//! is the pre-boot one (empty) — the parity gate the plan counts, exposed to
+//! the page the same way `prime_mmio_*` exposes the peripheral map.
 //!
 //! Timer & delivery (`prime_ticks/callbacks/callbacks_suppressed`,
 //! `prime_unmapped_count`, `prime_blocks_*`): the deterministic timer's
@@ -41,7 +42,8 @@
 //! step boundaries, the unmapped residue (the timer block itself is mapped
 //! device traffic), and the blocked-wait report, one row each through the
 //! `prime_blocks_*` accessors. The block rows are rebuilt after each
-//! `prime_run` beside the census; the counters are live machine state. The
+//! `prime_run` (the census beside them rebuilds lazily, on its first query);
+//! the counters are live machine state. The
 //! boot runs at `TimerBlock::new()`'s default ratio (80 steps per tick) —
 //! no page knob (spec §8.4 keeps the page's "wall clock" panel host-side).
 //!
@@ -113,12 +115,23 @@ struct State {
     scan_changed_blocks: u32,
     scan_changed_bytes: u64,
     candidates: Vec<Candidate>,
-    /// Service census rows served by the `prime_hle_*` exports, rebuilt after
-    /// each `prime_run` (the `prime_mmio_*` pattern: build once, index by row).
+    /// Service census rows served by the `prime_hle_*` exports. Rebuilt
+    /// lazily: `prime_run` marks the served copy stale ([`State::hle_stale`])
+    /// and the next `prime_hle_*` query rebuilds it once from
+    /// `prime_core::svc::census()` (the `prime_mmio_*` pattern: build once,
+    /// index by row). Before any run the rows are the pre-boot census —
+    /// empty — exactly what [`prime_load`] leaves.
     hle: Vec<prime_core::svc::CensusRow>,
+    /// Whether the next `prime_hle_*` read must rebuild [`State::hle`] first.
+    /// Set by `prime_run` (the machine ran, so the served copy may be
+    /// outdated), cleared by [`prime_load`] (until the new machine's first
+    /// service call the core's per-boot accounting still describes the
+    /// *previous* boot, so a rebuild there would serve the wrong census) and
+    /// by the rebuild itself.
+    hle_stale: bool,
     /// Blocked-wait rows served by the `prime_blocks_*` exports, rebuilt
-    /// after each `prime_run` beside the census (the same build-once,
-    /// index-by-row pattern).
+    /// after each `prime_run` (the same build-once, index-by-row pattern;
+    /// the census they sit beside rebuilds lazily — see [`State::hle`]).
     blocks: Vec<prime_core::svc::WaitStat>,
 }
 
@@ -141,6 +154,7 @@ impl State {
             scan_changed_bytes: 0,
             candidates: Vec::new(),
             hle: Vec::new(),
+            hle_stale: false,
             blocks: Vec::new(),
         }
     }
@@ -254,6 +268,12 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
             st.scan_changed_blocks = 0;
             st.scan_changed_bytes = 0;
             st.hle.clear();
+            // Not stale: the served census is the pre-boot empty one until
+            // this machine's first `prime_run` — the core's per-boot service
+            // accounting still describes the *previous* boot until the new
+            // machine's first dispatch retires, so rebuilding now would serve
+            // that boot's rows instead of none.
+            st.hle_stale = false;
             st.blocks.clear();
             st.keys = [0u8; 8];
             // The wasm boot runs at the core's default tick ratio (80 steps
@@ -319,12 +339,15 @@ pub extern "C" fn prime_run(max_steps: u32) -> i32 {
         },
         None => 2,
     };
-    // Rebuild the census the prime_hle_* exports serve and the blocked-wait
-    // report the prime_blocks_* exports serve: the machine just ran, so its
-    // service layer knows what the firmware reached and what it waits on.
+    // The machine just ran, so its service layer knows what the firmware
+    // reached and what it waits on. The census the prime_hle_* exports serve
+    // is only marked stale here — the first query that needs it rebuilds it
+    // once, which is the ABI's identical data at a lazier time — while the
+    // blocked-wait report the prime_blocks_* exports serve is rebuilt now,
+    // beside it.
     if result != 2 {
         let st = state();
-        st.hle = prime_core::svc::census();
+        st.hle_stale = true;
         st.blocks = prime_core::svc::wait_blocks();
     }
     result
@@ -663,25 +686,38 @@ fn hle_state_code(state: &prime_core::svc::ServiceState) -> u32 {
     }
 }
 
-/// Rows in the service census (rebuilt after each `prime_run`, cleared by
-/// `prime_load`): one per SDKLIB number the firmware has called.
+/// The served census rows, rebuilt first when a `prime_run` marked them
+/// stale. Every `prime_hle_*` reader goes through here, so one query after a
+/// run rebuilds once and the rest serve the cached rows.
+#[allow(static_mut_refs)]
+fn served_hle() -> &'static mut Vec<prime_core::svc::CensusRow> {
+    let st = state();
+    if st.hle_stale {
+        st.hle = prime_core::svc::census();
+        st.hle_stale = false;
+    }
+    &mut st.hle
+}
+
+/// Rows in the service census (rebuilt lazily on the first query after a
+/// `prime_run`, cleared by `prime_load`): one per SDKLIB number the firmware
+/// has called.
 #[no_mangle]
 pub extern "C" fn prime_hle_rows() -> u32 {
-    state().hle.len() as u32
+    served_hle().len() as u32
 }
 
 /// SDKLIB number of census row `i`, in first-hit order (0 when out of range).
 #[no_mangle]
 pub extern "C" fn prime_hle_number(i: u32) -> u32 {
-    state().hle.get(i as usize).map(|r| r.number).unwrap_or(0)
+    served_hle().get(i as usize).map(|r| r.number).unwrap_or(0)
 }
 
 /// State of census row `i`: 0 Derived, 1 Ported, 2 Invented, 3 Unimplemented,
 /// 4 Unreached. An out-of-range row reads as Unreached (it does not exist).
 #[no_mangle]
 pub extern "C" fn prime_hle_state(i: u32) -> u32 {
-    state()
-        .hle
+    served_hle()
         .get(i as usize)
         .map(|r| hle_state_code(&r.state))
         .unwrap_or(4)
@@ -691,7 +727,7 @@ pub extern "C" fn prime_hle_state(i: u32) -> u32 {
 /// range).
 #[no_mangle]
 pub extern "C" fn prime_hle_count(i: u32) -> u32 {
-    state().hle.get(i as usize).map(|r| r.count).unwrap_or(0)
+    served_hle().get(i as usize).map(|r| r.count).unwrap_or(0)
 }
 
 /// Pointer to the emulated RAM, so the host can inspect memory directly.

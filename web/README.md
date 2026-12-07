@@ -223,11 +223,15 @@ of the status panel's redraw guard: it pauses a demonstrably live machine,
 asserts unchanged status lines produce no upload, then changes the content
 (one step, or a re-boot on a faulted machine) and asserts the panel redraws.
 
-What `verify.mjs` checks (37 checks, both containers pass): plain
+What `verify.mjs` checks (40 checks, both containers pass): plain
 `WebAssembly.instantiate`, `prime_load` accepting the container, image kind,
 RAM mapping, the lenient skip log, the service census over `prime_hle_*`
 (non-empty on the ELF; honestly empty on the update image, which faults in its
-loader before any service call), timer parity over `prime_ticks` /
+loader before any service call; the census is rebuilt lazily — one rebuild on
+the first query after a `prime_run` — so the check drives the interleaved
+shape: the empty pre-boot census before any run, stable reads across repeated
+queries, and a second run's calls reflected through every reader), timer
+parity over `prime_ticks` /
 `prime_callbacks` / `prime_unmapped_count` / `prime_blocks_*` (the tick count
 is the measured constant for the budget — the firmware arms the timer at
 step 81,808, not at step 0; the delivered-callback count equals the native
@@ -273,7 +277,7 @@ pre-P0 `blx r2` wall) — are superseded because the firmware now boots past
 The new artifact reproduces the native CLI on the ELF target exactly: a
 fresh wasm boot run to 2,000,000 steps delivers **123 callbacks**, the number
 `tests/callback.rs::native_delivery_count_at_two_million` pins in native, and
-`verify.mjs` is **37/37** on both containers (`page-check.mjs` passes in all
+`verify.mjs` is **40/40** on both containers (`page-check.mjs` passes in all
 four variants: default, `--fb`, `--fw=img`, `--fw=img --fb`).
 
 One caveat stays: `prime-core` is being extended in parallel, so the

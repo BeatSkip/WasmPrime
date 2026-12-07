@@ -183,9 +183,13 @@ impl TimerBlock {
     }
 
     /// 32-bit write: verbatim storage, plus the TCON side effects when the
-    /// write covers [`TCON`] — auto-reload and start flags follow their bits,
-    /// and a manual update latches TCNTB4 into the counter (the firmware's
-    /// own `0x0060_0000` sequence, §1.2 of the research notes).
+    /// write is the aligned word store at [`TCON`] (`off == TCON` exactly —
+    /// the register path requires that alignment: an unaligned word that
+    /// merely straddles the register, like any 16/8-bit store into it, is
+    /// verbatim bytes only, no side effects): auto-reload and start flags
+    /// follow their bits, and a manual update latches TCNTB4 into the counter
+    /// (the firmware's own `0x0060_0000` sequence, §1.2 of the research
+    /// notes).
     pub fn write32(&mut self, off: u32, value: u32) {
         self.store(off, 4, value);
         if off == TCON {
