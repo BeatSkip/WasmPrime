@@ -437,7 +437,7 @@ fn findclose_frees_the_slot_and_makes_it_reusable() {
         "_findclose answers 0 (refs/primeshim/src/filesystem.c:1064, refs/primeu2/PrimU/svc_filesystem.cpp:808)"
     );
     assert_eq!(svc::find_handles(), CAP - 1, "exactly one slot freed");
-    // … and zeroes the 0x28-byte guest context (filesystem.c:1062).
+    // … and zeroes the 0x28-byte guest context (filesystem.c:1064).
     for (i, b) in ctx_bytes(&soc, ctxs[0]).iter().enumerate() {
         assert_eq!(*b, 0, "ctx byte {i:#x} must be zero after _findclose");
     }
@@ -613,7 +613,7 @@ fn create_file(soc: &mut Soc, path: &str) -> u32 {
 
 /// `DeviceIoControl(handle, request, in, inSize, out, outSize, retlen,
 /// overlapped)` — the 8-argument shape both references bind
-/// (refs/primeshim/src/system_shim.c:1022, refs/primeu2/PrimU/svc_devices.cpp:627).
+/// (refs/primeshim/src/system_shim.c:1022, refs/primeu2/PrimU/svc_devices.cpp:630-634).
 /// Arguments 5..8 live above the 8-byte veneer frame (`[sp+8]`, `[sp+12]`,
 /// …), where `support::call` parks `sp`.
 fn device_ioctl(
@@ -694,7 +694,7 @@ fn deviceiocontrol_answers_the_measured_shapes() {
     );
 
     // BACK 0x109: the max backlight level — [out]=3, retlen 4, ret 1
-    // (refs/primeu2/PrimU/svc_devices.cpp:757-764).
+    // (refs/primeu2/PrimU/svc_devices.cpp:841-847).
     let out_back = support::scratch(&soc, 20);
     prefill(&mut soc, out_back, 4);
     let retlen_back = support::scratch(&soc, 24);
@@ -708,7 +708,7 @@ fn deviceiocontrol_answers_the_measured_shapes() {
     assert_eq!(peek32(&soc, retlen_back), 4, "4 bytes were reported written");
 
     // FACTORY 0x100 (mount): ret 1, nothing written
-    // (refs/primeu2/PrimU/svc_devices.cpp:960-967).
+    // (refs/primeu2/PrimU/svc_devices.cpp:1010-1015).
     let retlen_mount = support::scratch(&soc, 25);
     prefill(&mut soc, retlen_mount, 4);
     assert_eq!(device_ioctl(&mut soc, h_factory, 0x100, 0, 0, 0, 0, retlen_mount), 1);
@@ -716,7 +716,7 @@ fn deviceiocontrol_answers_the_measured_shapes() {
 
     // FACTORY 0x102 (the FRP read): the empty factory partition zero-fills
     // the whole output and reports its size (1250B measured,
-    // refs/primeu2/PrimU/svc_devices.cpp:977-995).
+    // refs/primeu2/PrimU/svc_devices.cpp:1024-1041).
     let out_frp = support::scratch(&soc, 70);
     prefill(&mut soc, out_frp, 1250);
     let retlen_frp = support::scratch(&soc, 26);
@@ -729,14 +729,14 @@ fn deviceiocontrol_answers_the_measured_shapes() {
     assert!(peek_bytes(&soc, out_frp, 1250).iter().all(|&b| b == 0), "1250 zero bytes");
     assert_eq!(peek32(&soc, retlen_frp), 1250, "the whole buffer was reported written");
 
-    // FACTORY 0x101 (unmount): ret 1 (refs/primeu2/PrimU/svc_devices.cpp:969-975).
+    // FACTORY 0x101 (unmount): ret 1 (refs/primeu2/PrimU/svc_devices.cpp:1017-1022).
     let retlen_unmount = support::scratch(&soc, 27);
     prefill(&mut soc, retlen_unmount, 4);
     assert_eq!(device_ioctl(&mut soc, h_factory, 0x101, 0, 0, 0, 0, retlen_unmount), 1);
     assert_eq!(peek32(&soc, retlen_unmount), 0);
 
     // ARCH: [out]=0 (refs/primeshim/src/system_shim.c:967-980; primeu2's
-    // 0x100 agrees, refs/primeu2/PrimU/svc_devices.cpp:687-693).
+    // 0x100 agrees, refs/primeu2/PrimU/svc_devices.cpp:709-715).
     let out_arch = support::scratch(&soc, 21);
     prefill(&mut soc, out_arch, 4);
     let retlen_arch = support::scratch(&soc, 28);
@@ -760,7 +760,7 @@ fn deviceiocontrol_answers_the_measured_shapes() {
 
     // An unknown request on a known device: the references' default answer
     // — the output zero-filled, ret 1 (primeu2's per-kind defaults,
-    // e.g. refs/primeu2/PrimU/svc_devices.cpp:765-770; primeshim's compat
+    // e.g. refs/primeu2/PrimU/svc_devices.cpp:848-851; primeshim's compat
     // stub answers 1 too, refs/primeshim/src/system_shim.c:995-1004).
     let out_unknown = support::scratch(&soc, 32);
     prefill(&mut soc, out_unknown, 8);
@@ -775,8 +775,8 @@ fn deviceiocontrol_answers_the_measured_shapes() {
     assert_eq!(peek32(&soc, retlen_unknown), 0);
 
     // A garbage handle: the one error both references answer — 0
-    // (refs/primeu2/PrimU/svc_devices.cpp:631-638; primeshim's EBADF,
-    // refs/primeshim/src/device.c:150-156) — with the tree's honest
+    // (refs/primeu2/PrimU/svc_devices.cpp:638-642; primeshim's EBADF,
+    // refs/primeshim/src/device.c:161-164) — with the tree's honest
     // last_error.
     let retlen_garbage = support::scratch(&soc, 31);
     prefill(&mut soc, retlen_garbage, 4);
@@ -789,7 +789,7 @@ fn deviceiocontrol_answers_the_measured_shapes() {
     );
 
     // A negative output size (i32) is primeshim's EINVAL error — `*result = 0`,
-    // return 0 (refs/primeshim/src/system_shim.c:1024-1029) — and the guard
+    // return 0 (refs/primeshim/src/system_shim.c:1027-1032) — and the guard
     // that keeps a huge u32 size from zero-filling gigabytes of guest RAM.
     let retlen_negative = support::scratch(&soc, 34);
     prefill(&mut soc, retlen_negative, 4);
@@ -825,7 +825,7 @@ fn closehandle_answers_primeu2s_shape() {
     );
 
     // Garbage and the invalid sentinels: 0, no panic
-    // (refs/primeu2/PrimU/svc_devices.cpp:1177-1180).
+    // (refs/primeu2/PrimU/svc_devices.cpp:1171-1193).
     assert_eq!(close_handle(&mut soc, 0), 0);
     assert_eq!(close_handle(&mut soc, 0xFFFF_FFFF), 0);
     assert_eq!(close_handle(&mut soc, 0x1234_5678), 0);

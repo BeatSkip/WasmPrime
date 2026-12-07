@@ -1004,8 +1004,10 @@ impl AuditWalk {
 /// did not ask for.
 ///
 /// This is the regression signal for mode-switching fixes: a correct core keeps
-/// it at 0. It walks the machine exactly like [`Soc::run`] (same options, fresh
-/// boot) and classifies every instruction:
+/// it at 0. It walks the machine exactly like [`Soc::run`] as to the options
+/// (same switches, fresh boot), but without the init frame the run path
+/// installs on top of them ([`Soc::install_init_frame`], at its run site) —
+/// and classifies every instruction:
 ///
 /// * a branch whose encoding demands a mode the core did not enter starts a
 ///   "wrong state" window;
