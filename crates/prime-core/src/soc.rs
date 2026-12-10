@@ -65,6 +65,35 @@ pub struct CallbackFrame {
     pub cpsr: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestThreadState { Runnable, Suspended, Terminated }
+
+#[derive(Debug, Clone)]
+struct GuestThread {
+    id: u32,
+    handle: u32,
+    priority: u16,
+    context: crate::cpu::CpuContext,
+    state: GuestThreadState,
+    stack_low: u32,
+    stack_top: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestThreadReport {
+    pub id: u32,
+    pub handle: u32,
+    pub priority: u16,
+    pub runnable: bool,
+    pub suspended: bool,
+    pub terminated: bool,
+    pub stack_low: u32,
+    pub stack_top: u32,
+}
+
+const DEFAULT_GUEST_STACK_BYTES: u32 = 0x2000;
+const GUEST_STACK_GAP: u32 = 8;
+
 /// One instruction that changed `r13`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpEvent {
@@ -271,6 +300,9 @@ pub struct RunReport {
     /// nothing ever set or released — snapshotted from the service layer's
     /// live state at report time (spec §8.4).
     pub blocks: Vec<crate::svc::WaitStat>,
+    pub guest_threads: Vec<GuestThreadReport>,
+    pub current_thread_id: u32,
+    pub thread_switches: u64,
 }
 
 pub struct Soc {
@@ -343,6 +375,14 @@ pub struct Soc {
     /// is stacked keeps its pending slot until the handler returns, so every
     /// completed cycle delivers exactly once.
     pub callback_frames: Vec<CallbackFrame>,
+    // Cooperative, deterministic guest-thread scheduler state.
+    threads: Vec<GuestThread>,
+    current_thread: usize,
+    next_thread_id: u32,
+    thread_stack_cursor: u32,
+    thread_switches: u64,
+    reschedule_pending: bool,
+    create_inhibit: u8,
 }
 
 /// Banked-register slot for a mode (`Cpu` keeps the same order).
@@ -443,6 +483,7 @@ impl Soc {
                 slot
             }
         };
+        let initial_context = cpu.save_context();
         let mut soc = Self {
             cpu,
             image,
@@ -466,8 +507,18 @@ impl Soc {
             callback_suppressed: 0,
             callback_first_suppressed: None,
             callback_frames: Vec::new(),
+            threads: vec![GuestThread { id: 1, handle: 0, priority: 8,
+                context: initial_context, state: GuestThreadState::Runnable,
+                stack_low: base, stack_top: sp_boot }],
+            current_thread: 0,
+            next_thread_id: 2,
+            thread_stack_cursor: 0,
+            thread_switches: 0,
+            reschedule_pending: false,
+            create_inhibit: 0,
         };
         soc.install_init_frame();
+        soc.thread_stack_cursor = crate::svc::hle_arena_start(&mut soc.cpu).saturating_sub(GUEST_STACK_GAP);
         soc
     }
 
@@ -645,6 +696,7 @@ impl Soc {
         let sp_before = self.cpu.r[13];
         let mode_before = self.cpu.mode();
         let exception_before = self.cpu.last_exception;
+        let call_args = [self.cpu.r[0], self.cpu.r[1], self.cpu.r[2], self.cpu.r[3]];
         let result = self.cpu.step();
         if result.is_ok() && gate {
             self.gate_return(pc);
@@ -664,8 +716,100 @@ impl Soc {
                 self.timer_pending += 1;
             }
             self.after_step(pc, sp_before, mode_before, exception_before);
+            if let Some(number) = svc { self.thread_service(number, call_args); }
+            if self.create_inhibit > 0 { self.create_inhibit -= 1; }
+            if self.callback_frames.is_empty() && self.reschedule_pending && self.create_inhibit == 0 {
+                self.schedule_thread();
+            }
         }
         result
+    }
+
+    fn thread_service(&mut self, number: u32, args: [u32; 4]) {
+        match number {
+            0x10000 => { // OSCreateThread: descriptor returned in r0 by svc::dispatch
+                let handle = self.cpu.r[0];
+                if handle == 0 || self.threads.iter().any(|t| t.handle == handle) { return; }
+                let entry = self.cpu.bus.read32(handle + 0x18);
+                let argument = self.cpu.bus.read32(handle + 0x1c);
+                let requested = self.cpu.bus.read32(handle + 0x24);
+                let flags = self.cpu.bus.read16(handle + 0x20);
+                let priority = self.cpu.bus.read16(handle + 0x22);
+                let size = requested.max(DEFAULT_GUEST_STACK_BYTES).saturating_add(7) & !7;
+                let ram_end = self.cpu.bus.base.wrapping_add(self.cpu.bus.ram.len() as u32);
+                let low = match self.thread_stack_cursor.checked_sub(size) {
+                    Some(low) if low >= self.cpu.bus.base.saturating_add(self.image.header_code_end)
+                        && low.saturating_add(size) <= ram_end => low,
+                    _ => {
+                        self.cpu.bus.write32(handle + 0x10, 0x66);
+                        self.cpu.r[0] = 0;
+                        return;
+                    }
+                };
+                let top = low.saturating_add(size) & !7;
+                self.thread_stack_cursor = low.saturating_sub(GUEST_STACK_GAP);
+                let id = self.next_thread_id;
+                self.next_thread_id = self.next_thread_id.wrapping_add(1).max(2);
+                self.threads.push(GuestThread { id, handle, priority,
+                    context: self.cpu.new_thread_context(entry, argument, top),
+                    state: if flags & 8 != 0 { GuestThreadState::Suspended } else { GuestThreadState::Runnable },
+                    stack_low: low, stack_top: top });
+                self.cpu.bus.write32(handle + 0x10, 0);
+                self.create_inhibit = 2;
+            }
+            0x10002 => {
+                if let Some(thread) = self.threads.iter_mut().find(|t| t.handle == args[0]) {
+                    thread.priority = args[1] as u16;
+                }
+            }
+            0x10008 | 0x1000a | 0x1000e | 0x1001c => {
+                // Sleep and wait calls yield cooperatively. Wait results remain
+                // the HLE's current immediate timeout/success result; no waiter
+                // queue or deadline is synthesized here.
+                self.reschedule_pending = true;
+            }
+            0x10004 => self.thread_state(args[0], GuestThreadState::Suspended),
+            0x10005 | 0x10006 => self.thread_state(args[0], GuestThreadState::Runnable),
+            0x10001 | 0x10007 => {
+                let handle = if number == 0x10007 { self.threads[self.current_thread].handle } else { args[0] };
+                if let Some(i) = self.threads.iter().position(|t| t.handle == handle) {
+                    self.threads[i].state = GuestThreadState::Terminated;
+                    if i == self.current_thread { self.reschedule_pending = true; }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn thread_state(&mut self, handle: u32, state: GuestThreadState) {
+        if let Some(i) = self.threads.iter().position(|t| t.handle == handle) {
+            if self.threads[i].state != GuestThreadState::Terminated {
+                self.threads[i].state = state;
+                if i == self.current_thread && state != GuestThreadState::Runnable { self.reschedule_pending = true; }
+            }
+        }
+    }
+
+    fn schedule_thread(&mut self) {
+        self.reschedule_pending = false;
+        self.threads[self.current_thread].context = self.cpu.save_context();
+        let n = self.threads.len();
+        let start = (self.current_thread + 1) % n;
+        let mut next = None;
+        for offset in 0..n {
+            let index = (start + offset) % n;
+            if self.threads[index].state != GuestThreadState::Runnable { continue; }
+            if next.map_or(true, |best: usize| self.threads[index].priority > self.threads[best].priority) {
+                next = Some(index);
+            }
+        }
+        if let Some(next) = next {
+            if next != self.current_thread {
+                self.current_thread = next;
+                self.cpu.restore_context(self.threads[next].context);
+                self.thread_switches = self.thread_switches.saturating_add(1);
+            }
+        }
     }
 
     /// The `svc` immediate at `pc`, if the instruction there is an `svc`.
@@ -863,6 +1007,64 @@ impl Soc {
             callbacks_suppressed: self.callback_suppressed,
             callback_first_suppressed: self.callback_first_suppressed,
             blocks: crate::svc::wait_blocks(),
+            guest_threads: self.threads.iter().map(|t| GuestThreadReport {
+                id: t.id, handle: t.handle, priority: t.priority,
+                runnable: t.state == GuestThreadState::Runnable,
+                suspended: t.state == GuestThreadState::Suspended,
+                terminated: t.state == GuestThreadState::Terminated,
+                stack_low: t.stack_low, stack_top: t.stack_top,
+            }).collect(),
+            current_thread_id: self.threads[self.current_thread].id,
+            thread_switches: self.thread_switches,
         }
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    use crate::{bus::Bus, cpu::MODE_SVC, loader::ImageInfo};
+
+    #[test]
+    fn create_resume_and_switch_guest_contexts() {
+        let base = 0x0010_0000;
+        let bus = Bus::new(base, vec![0; 0x40_000]);
+        let mut cpu = Cpu::new(bus, base + 0x100, 0x1000);
+        cpu.cpsr = MODE_SVC;
+        cpu.r[13] = base + 0x3f000;
+        let image = ImageInfo { header_total: 0x1000, header_code_end: 0x1000,
+            header_aux: 0, header_version: 0, payload_offset: 0,
+            payload_len: 0x1000, load_base: base };
+        let mut soc = Soc::with_cpu(cpu, image);
+        soc.thread_stack_cursor = base + 0x20000;
+        crate::svc::reset();
+        soc.besta_gates = false;
+        soc.cpu.bus.write32(base + 0x100, 0xef01_0000); // SVC OSCreateThread
+        soc.cpu.r[0] = base + 0x801;
+        soc.cpu.r[1] = 0xcafe;
+        soc.cpu.r[2] = 0x3000;
+        soc.cpu.r[3] = 1; // deferred
+        soc.cpu.r[15] = base + 0x100;
+        soc.step().expect("OSCreateThread SVC retires");
+        let handle = soc.cpu.r[0];
+        assert_ne!(handle, 0);
+        assert_eq!(soc.threads.len(), 2);
+        assert_eq!(soc.threads[1].state, GuestThreadState::Suspended);
+        assert_eq!(soc.threads[1].stack_top & 7, 0);
+
+        soc.thread_service(0x10005, [handle, 0, 0, 0]);
+        soc.schedule_thread();
+        assert_eq!(soc.current_thread, 1);
+        assert_eq!(soc.cpu.r[15], base + 0x800);
+        soc.cpu.r[4] = 0x1234;
+        soc.thread_state(handle, GuestThreadState::Suspended);
+        soc.schedule_thread();
+        assert_eq!(soc.current_thread, 0);
+        soc.cpu.r[4] = 0x5678;
+        soc.thread_state(handle, GuestThreadState::Runnable);
+        soc.schedule_thread();
+        assert_eq!(soc.current_thread, 1);
+        assert_eq!(soc.cpu.r[4], 0x1234);
+        assert_eq!(soc.thread_switches, 3);
     }
 }
