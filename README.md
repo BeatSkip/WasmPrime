@@ -4,6 +4,9 @@ An ARMv7-A/Thumb-2 interpreter for the HP Prime G2 that runs the **real** firmwa
 image, plus a WebAssembly build and a browser page that drives it. Nothing here
 fakes calculator output.
 
+**Try it: <https://beatskip.github.io/WasmPrime/>**. Made by [BeatSkip](https://github.com/BeatSkip).
+Not affiliated with HP; the firmware and the calculator's artwork are HP's.
+
 ```
 crates/prime-core   bus, CPU, SoC, HLE service layer, loader
 crates/prime-cli    prime-run: headless runs, wall reports, evidence
@@ -39,6 +42,8 @@ Elsewhere:
 tools/build-web.sh
 node tools/serve.mjs --open
 ```
+
+Every push to `main` is tested and published by `.github/workflows/pages.yml`.
 
 The **Debug** button under the calculator shows run statistics: clock accuracy, speed
 compared with a real Prime, CPU load, frame rate. See `web/README.md`.

@@ -8,6 +8,8 @@ target/
 web/prime_wasm.wasm
 # disk archive packed from workspace/ by the same script
 web/disk.bin
+# the published site, assembled by tools/build-site.sh
+_site/
 
 # reference checkouts (cloned by refs/README.md, pinned by commit)
 #refs/
