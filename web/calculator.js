@@ -2,15 +2,11 @@
 // Everything about the emulated machine is in calculator-runtime.js.
 
 import { FIRMWARE, LCD_HEIGHT, LCD_WIDTH, hex32, instantiateWasm } from './machine.js';
-import { Calculator, MIN_MIPS, REAL_MIPS, Statistics, TOUCH } from './calculator-runtime.js';
+import { Calculator, REAL_MIPS, Statistics, TOUCH } from './calculator-runtime.js';
 
 const $ = (id) => document.getElementById(id);
 
-/** Share of the measured host speed given to the emulated CPU; the rest is headroom. */
-const HOST_SHARE = 0.5;
-
 let calc = null;
-let hostMips = 0;
 let freshDisk = null;
 
 function message(text, bad = false) {
@@ -204,7 +200,8 @@ function animate() {
   if (!calc.alive) return;
   try {
     const frame = calc.frame();
-    stats.add(frame, paint());
+    // Nothing ran, nothing to draw.
+    stats.add(frame, frame.executed > 0 && paint());
   } catch (error) {
     calc.alive = false;
     console.error(error);
@@ -217,10 +214,14 @@ function animate() {
 
 function restart() {
   releaseKeys();
-  const chosen = $('speed').value;
-  calc.restart(chosen === 'auto' ? Math.max(MIN_MIPS, hostMips * HOST_SHARE) : Number(chosen));
+  calc.restart();
   stats.clear();
   message('');
+}
+
+function chooseSpeed() {
+  const chosen = $('speed').value;
+  calc.chooseSpeed(chosen === 'auto' ? null : Number(chosen));
 }
 
 // ------------------------------------------------------------------ debug panel
@@ -234,21 +235,20 @@ function missingServices(ex) {
 }
 
 function updateDebug() {
-  const now = stats.take(calc.mips);
+  const now = stats.take();
   if ($('debug').hidden || !calc.alive) return;
   const { ex } = calc.machine;
-  if (now.hostMips) hostMips = now.hostMips;
-  const steps = Number(ex.prime_instructions());
   $('clock').textContent = `${percent(now.clock)} of real time`;
   $('cpu').textContent = `${calc.mips} MIPS`;
   $('versus').textContent = `about ${percent(calc.mips / REAL_MIPS)} of its speed`;
   $('load').textContent = `${percent(now.load)} (${now.executedMips.toFixed(1)} MIPS)`;
-  $('host').textContent = `${hostMips.toFixed(0)} MIPS`;
+  $('host').textContent = calc.hostMips ? `${calc.hostMips.toFixed(0)} MIPS` : '–';
   $('fps').textContent = `${now.fps.toFixed(0)} fps`;
   $('repaints').textContent = `${now.repaints.toFixed(1)} per second`;
   $('frameTime').textContent = `${now.frameMs.toFixed(1)} ms, worst ${now.worstMs.toFixed(1)} ms`;
-  $('uptime').textContent = `${(steps / calc.stepsPerMs / 1000).toFixed(0)} s`;
+  $('uptime').textContent = `${(Number(ex.prime_clock_ms()) / 1000).toFixed(0)} s`;
   $('instructions').textContent = `${(calc.executed() / 1e6).toFixed(1)} M`;
+  $('translated').textContent = `${ex.prime_jit_regions()} pieces, ${(calc.translator.bytes / 1024).toFixed(0)} KB`;
   $('pc').textContent = hex32(ex.prime_pc());
   $('missing').textContent = `${missingServices(ex)}`;
 }
@@ -280,15 +280,12 @@ async function start() {
   freshDisk = disk;
   const machine = await instantiateWasm(wasm);
   machine.attachDisk(freshDisk);
-  const ready = new Calculator(machine, firmware);
-  hostMips = ready.measureHost();
-  // The measurement ran the firmware, so start again from a clean disk.
-  machine.attachDisk(freshDisk);
   const saved = await storage.load().catch(() => null);
   if (saved && !machine.restoreDisk(saved)) console.warn('The saved calculator is damaged; starting fresh.');
   savedVersion = machine.ex.prime_disk_version();
-  calc = ready;
-  restart();
+  calc = new Calculator(machine, firmware);
+  chooseSpeed();
+  message('');
 
   wireTouch();
   wireKeyboard();
@@ -302,7 +299,7 @@ async function start() {
   });
   $('speed').addEventListener('change', () => {
     remember.set('speed', $('speed').value);
-    restart();
+    chooseSpeed();
   });
   setInterval(updateDebug, 500);
   setInterval(saveDisk, 1000);

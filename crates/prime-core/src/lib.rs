@@ -8,6 +8,7 @@ pub mod bus;
 pub mod cpu;
 pub mod feed;
 mod heap;
+pub mod jit;
 pub mod loader;
 pub mod sched;
 pub mod soc;

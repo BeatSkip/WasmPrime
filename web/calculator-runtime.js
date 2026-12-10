@@ -1,6 +1,8 @@
 // The calculator behind the page: real-time pacing, input and statistics.
 // No DOM and no Node APIs, so calculator-check.mjs drives the same code.
 
+import { Translator } from './machine.js';
+
 /** One timer tick of the hardware is 80 µs (docs/evidence/2026-12-06-p2-timer-research-notes.md). */
 const TICK_MS = 0.08;
 
@@ -16,6 +18,12 @@ export const REAL_MIPS = 400;
  * docs/evidence/2026-12-10-boot-to-home.md).
  */
 export const MIN_MIPS = 10;
+
+/** Speed to start at, before the first measurement. */
+const FIRST_MIPS = 30;
+
+/** Share of the measured host speed given to the emulated CPU; the rest is headroom. */
+const HOST_SHARE = 0.6;
 
 /** Time the page may fall behind before it gives up catching up. */
 const MAX_DEBT_MS = 100;
@@ -35,52 +43,63 @@ export class Calculator {
     this.machine = machine;
     this.firmware = firmware;
     this.now = now;
-    this.mips = MIN_MIPS;
-    this.restart(MIN_MIPS);
+    /** Emulated speed chosen by the user, or null to follow the host. */
+    this.fixed = null;
+    /** What the host turned out to manage, in MIPS; 0 until measured. */
+    this.hostMips = 0;
+    this.translator = null;
+    this.restart();
   }
 
-  /**
-   * Reset the calculator with an emulated CPU of `mips`. The disks stay. The
-   * speed cannot change while running: the firmware's clock counts instructions.
-   */
-  restart(mips = this.mips) {
-    this.mips = Math.max(1, Math.round(mips));
+  /** Reset the calculator. The disks stay. */
+  restart() {
+    this.translator?.stop();
     this.machine.loadImage(this.firmware, 'armfir.elf');
-    this.machine.ex.prime_set_steps_per_tick(this.mips * 80);
-    this.stepsPerMs = (this.mips * 80) / TICK_MS;
+    this.translator = new Translator(this.machine);
+    this.setSpeed(this.fixed ?? FIRST_MIPS);
     this.pending = [];
     this.debt = 0;
     this.last = null;
     this.alive = true;
+    this.sample = { executed: 0, busy: 0 };
+  }
+
+  /** Fix the emulated CPU at `mips`, or pass null to follow the host. */
+  chooseSpeed(mips) {
+    this.fixed = mips;
+    this.setSpeed(mips ?? this.affordable());
+  }
+
+  setSpeed(mips) {
+    this.mips = Math.max(1, Math.round(mips));
+    this.machine.ex.prime_set_steps_per_tick(this.mips * 80);
+    this.stepsPerMs = (this.mips * 80) / TICK_MS;
+  }
+
+  affordable() {
+    if (!this.hostMips) return FIRST_MIPS;
+    return Math.min(Math.max(this.hostMips * HOST_SHARE, MIN_MIPS), REAL_MIPS);
   }
 
   /**
-   * Time the start of the firmware for `ms` and return the host's speed in
-   * MIPS. Leaves the machine part-way through a boot: call `restart` after it.
+   * Learn from a frame how fast the host is, and follow it. The speed varies
+   * with the work and grows while code gets translated.
    */
-  measureHost(ms = 250) {
-    const { ex } = this.machine;
-    let mips = 0;
-    const end = this.now() + ms;
-    // The wasm compiler needs a moment to reach full speed, so the last,
-    // longest-warmed chunks count.
-    while (this.now() < end) {
-      const executed = this.executed();
-      const start = this.now();
-      if (ex.prime_run(500_000) !== 0) break;
-      const took = this.now() - start;
-      const ran = this.executed() - executed;
-      if (ran < 100_000) {
-        this.restart(this.mips); // booted already, now idle: go again
-      } else if (took > 0) {
-        const speed = ran / took / 1000;
-        mips = mips ? mips * 0.7 + speed * 0.3 : speed;
-      }
-    }
-    return mips;
+  learn(executed, busy) {
+    const { sample } = this;
+    sample.executed += executed;
+    sample.busy += busy;
+    // Idle frames say nothing; wait for enough real work to time.
+    if (executed < 50_000) sample.executed = sample.busy = 0;
+    if (sample.busy < 40) return;
+    const speed = sample.executed / sample.busy / 1000;
+    sample.executed = sample.busy = 0;
+    this.hostMips = this.hostMips ? (this.hostMips + speed) / 2 : speed;
+    const wanted = this.affordable();
+    if (this.fixed === null && Math.abs(wanted / this.mips - 1) > 0.15) this.setSpeed(wanted);
   }
 
-  /** Instructions really interpreted, without the skipped idle time. */
+  /** Instructions really executed, without the skipped idle time. */
   executed() {
     const { ex } = this.machine;
     return Number(ex.prime_instructions() - ex.prime_idle_steps());
@@ -115,7 +134,7 @@ export class Calculator {
   /** Run `ms` of the calculator's time. */
   advance(ms) {
     this.deliver();
-    if (this.machine.ex.prime_run(Math.round(ms * this.stepsPerMs)) !== 0) this.alive = false;
+    if (this.machine.ex.prime_run_fast(Math.round(ms * this.stepsPerMs)) !== 0) this.alive = false;
     return this.alive;
   }
 
@@ -137,7 +156,11 @@ export class Calculator {
       ran += 1;
       busy = this.now() - start;
     }
-    return { elapsed, ran, busy, executed: this.executed() - before };
+    const executed = this.executed() - before;
+    const steps = ran * this.stepsPerMs;
+    this.learn(executed, busy);
+    this.translator.poll();
+    return { elapsed, ran, busy, executed, steps };
   }
 }
 
@@ -152,6 +175,7 @@ export class Statistics {
     this.repaints = 0;
     this.elapsed = 0;
     this.ran = 0;
+    this.steps = 0;
     this.busy = 0;
     this.executed = 0;
     this.worst = 0;
@@ -162,26 +186,24 @@ export class Statistics {
     this.repaints += repainted ? 1 : 0;
     this.elapsed += frame.elapsed;
     this.ran += frame.ran;
+    this.steps += frame.steps;
     this.busy += frame.busy;
     this.executed += frame.executed;
     this.worst = Math.max(this.worst, frame.busy);
   }
 
-  /** Averages since the last call. `mips` is the emulated CPU's speed. */
-  take(mips) {
+  /** Averages since the last call. */
+  take() {
     const seconds = Math.max(this.elapsed, 1) / 1000;
-    const steps = this.ran * mips * 1000;
     const result = {
       fps: this.frames / seconds,
       repaints: this.repaints / seconds,
       /** Calculator time per host time; 1 is real time. */
       clock: this.ran / Math.max(this.elapsed, 1),
       /** Share of the emulated CPU's time the firmware was working. */
-      load: steps ? Math.min(this.executed / steps, 1) : 0,
-      /** Instructions interpreted per second of host time, in millions. */
+      load: this.steps ? Math.min(this.executed / this.steps, 1) : 0,
+      /** Instructions executed per second of host time, in millions. */
       executedMips: this.executed / seconds / 1e6,
-      /** The same per second spent emulating; null when there was too little to time. */
-      hostMips: this.executed > 1e6 && this.busy > 5 ? this.executed / this.busy / 1000 : null,
       frameMs: this.busy / Math.max(this.frames, 1),
       worstMs: this.worst,
     };

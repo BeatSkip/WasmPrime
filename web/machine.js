@@ -16,7 +16,8 @@
 //   prime_key_down/up(code)            8x8 matrix of the lab page, not delivered
 //   prime_send_key / prime_send_touch  real input, see calculator-runtime.js
 //   prime_disk_*                       the calculator's drives
-//   prime_set_steps_per_tick(n)        emulated CPU speed, before the first run
+//   prime_set_steps_per_tick(n)        emulated CPU speed
+//   prime_run_fast / prime_jit_*       see Translator
 //   prime_scan_snapshot/changed/candidates  RAM-change probe
 
 import { decodeInstruction } from './disasm.js';
@@ -423,6 +424,66 @@ export class PrimeMachine {
     const changedBytes = this.scanChangedBytes();
     const candidates = this.scanCandidates({ windowBytes, stepBytes, max });
     return { blocks, chunks: taken, live, changedBytes, candidates, ...this.stats() };
+  }
+}
+
+/**
+ * Compiles the firmware code the core translated to wasm (prime-core's jit.rs).
+ * Create one after each `loadImage`; only `prime_run_fast` uses the result.
+ */
+export class Translator {
+  constructor(machine) {
+    this.machine = machine;
+    this.table = machine.ex.__indirect_function_table;
+    /** First table index for translated code; a later machine reuses it. */
+    machine.tableStart ??= this.table.length;
+    machine.ex.prime_jit_enable(machine.tableStart);
+    /** Bytes of wasm compiled so far. */
+    this.bytes = 0;
+    this.compiling = false;
+    this.stopped = false;
+  }
+
+  /** Call before loading another machine: its table indices get reused. */
+  stop() {
+    this.stopped = true;
+  }
+
+  /** The next module, or null; makes room for it in the table. */
+  next() {
+    const { ex } = this.machine;
+    const len = ex.prime_jit_build();
+    if (!len) return null;
+    const missing = ex.prime_jit_table_end() - this.table.length;
+    if (missing > 0) this.table.grow(missing + 256);
+    this.bytes += len;
+    const ptr = ex.prime_jit_ptr();
+    return this.machine.heap().slice(ptr, ptr + len);
+  }
+
+  /** Compile what is waiting in the background, one module at a time. */
+  poll() {
+    if (this.compiling || this.stopped) return;
+    const bytes = this.next();
+    if (!bytes) return;
+    this.compiling = true;
+    WebAssembly.compile(bytes).then((module) => {
+      if (!this.stopped) this.install(module);
+    }).catch((error) => {
+      // Not fatal: the core keeps interpreting what it never gets.
+      console.warn('Translated code was refused:', error);
+      this.stopped = true;
+    }).finally(() => { this.compiling = false; });
+  }
+
+  install(module) {
+    new WebAssembly.Instance(module, { e: { m: this.machine.ex.memory, t: this.table } });
+    this.machine.ex.prime_jit_install();
+  }
+
+  /** Compile everything that is waiting, blocking. */
+  compileNow() {
+    for (let bytes = this.next(); bytes; bytes = this.next()) this.install(new WebAssembly.Module(bytes));
   }
 }
 

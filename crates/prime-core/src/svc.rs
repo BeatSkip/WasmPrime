@@ -2046,13 +2046,20 @@ pub(crate) fn signals() -> u64 {
 /// clock, scaled so it agrees with the timer block: one tick is 80 µs
 /// (`refs/primeshim/src/timer.c:17`), whatever number of steps that takes.
 pub fn clock_ms(cpu: &Cpu) -> u64 {
-    (cpu.instructions as u128 * 80 / cpu.bus.timer.steps_per_tick() as u128 / 1000) as u64
+    clock_us(cpu) / 1000
+}
+
+/// The same clock in µs.
+pub(crate) fn clock_us(cpu: &Cpu) -> u64 {
+    let (since, us) = cpu.clock_anchor;
+    us + (cpu.instructions - since) * 80 / cpu.bus.timer.steps_per_tick() as u64
 }
 
 /// The instruction count at which [`clock_ms`] reaches `ms`.
 pub(crate) fn steps_at_ms(cpu: &Cpu, ms: u64) -> u64 {
-    let steps = (ms as u128 * 1000 * cpu.bus.timer.steps_per_tick() as u128).div_ceil(80);
-    u64::try_from(steps).unwrap_or(u64::MAX)
+    let (since, us) = cpu.clock_anchor;
+    let wait = ms.saturating_mul(1000).saturating_sub(us);
+    since.saturating_add(wait.saturating_mul(cpu.bus.timer.steps_per_tick() as u64).div_ceil(80))
 }
 
 /// Swap in the resuming guest thread's `OSGetLastError` value, which the

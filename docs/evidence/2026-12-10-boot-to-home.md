@@ -41,6 +41,8 @@ clock at 100% of real time whenever it was read.
 
 ## Speed
 
+Superseded the same day by `2026-12-10-translator.md`; kept as the starting point.
+
 | | MIPS |
 | --- | --- |
 | native, busy | about 41 |
@@ -53,12 +55,11 @@ firmware's clock is right but its computing power is about 3% of the real one.
 
 ## Known gaps
 
-- Speed, as above. An interpreter will not close this; translating blocks of ARM
-  code to wasm might.
-- Dragging a plot by 100 pixels moved it by about 20.
+- Speed, as above, and dragging a plot by 100 pixels moved it by about 20. Both
+  solved by the translator.
 - Powering off (Shift, On) waits for input but leaves the last picture on the LCD.
 - History is only kept if the firmware wrote it to its disk before the page closed.
-- Not tried: Python, programs, 3D graphs, exam mode, connectivity, hours-long runs.
+- Not tried: programs, 3D graphs, exam mode, connectivity, hours-long runs.
 - Services the firmware can call but that were not reached are still missing, among
   them `SetSysTime`, `GetChineseFont`, `_OpenFileW`, `GetCurrentPathW`.
 - `HPPrime_OS.img` (the G2 image) still stops in its loader; that is a separate machine.

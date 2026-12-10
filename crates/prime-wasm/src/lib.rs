@@ -20,6 +20,9 @@
 //!    `prime_ram_base()` returns the RAM base for that image.
 //! 3. `prime_dealloc(ptr, len)` to give the staging buffer back.
 //! 4. `prime_run(max_steps)` -> 0 budget reached, 1 fault, 2 no machine.
+//!    `prime_run_fast` ends in the same state sooner, without the instruction
+//!    tail; with `prime_jit_*` the host can also have hot code translated to
+//!    wasm (`Translator` in `web/machine.js`, `prime_core::jit`).
 //!
 //! # Exports
 //!
@@ -143,6 +146,9 @@ struct State {
     blocks: Vec<prime_core::svc::WaitStat>,
     /// The archive [`prime_disk_save`] made last.
     disk: Vec<u8>,
+    /// The module [`prime_jit_build`] made last, and the table it needs.
+    jit: Vec<u8>,
+    jit_table_end: u32,
 }
 
 impl State {
@@ -167,6 +173,8 @@ impl State {
             hle_stale: false,
             blocks: Vec::new(),
             disk: Vec::new(),
+            jit: Vec::new(),
+            jit_table_end: 0,
         }
     }
 }
@@ -387,18 +395,24 @@ pub extern "C" fn prime_disk_ptr() -> *const u8 {
 // ---------------------------------------------------------------- time
 
 /// Set how many instructions make one 80 µs timer tick, i.e. the speed of the
-/// emulated CPU: `steps / 80` MIPS. Call it between `prime_load` and the first
-/// `prime_run`; later, the calculator's clock would jump. 0 = done, 1 = refused.
+/// emulated CPU: `steps / 80` MIPS. Works at any time; the calculator's clock
+/// continues from where it is. 0 = done, 1 = refused.
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn prime_set_steps_per_tick(steps: u32) -> u32 {
     match unsafe { SOC.as_mut() } {
-        Some(soc) if steps > 0 && soc.cpu.instructions == 0 => {
-            soc.cpu.bus.timer.set_steps_per_tick(steps);
+        Some(soc) if steps > 0 => {
+            soc.set_speed(steps);
             0
         }
         _ => 1,
     }
+}
+
+/// The calculator's own time since boot, in ms.
+#[no_mangle]
+pub extern "C" fn prime_clock_ms() -> u64 {
+    machine().map_or(0, |soc| svc::clock_ms(&soc.cpu))
 }
 
 /// How many of [`prime_instructions`] were skipped because every firmware
@@ -454,6 +468,90 @@ pub extern "C" fn prime_run(max_steps: u32) -> i32 {
         st.blocks = prime_core::svc::wait_blocks();
     }
     result
+}
+
+/// [`prime_run`] without the diagnostics of the bring-up page (instruction tail,
+/// stack log, blocked waits), several times faster. Same results and codes.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_run_fast(max_steps: u32) -> i32 {
+    match unsafe { SOC.as_mut() } {
+        Some(soc) => {
+            state().hle_stale = true;
+            !soc.run_fast(max_steps as u64) as i32
+        }
+        None => 2,
+    }
+}
+
+/// Hash of everything the firmware can observe, for comparing runs.
+#[no_mangle]
+pub extern "C" fn prime_fingerprint() -> u64 {
+    machine().map_or(0, |soc| soc.fingerprint())
+}
+
+// ---------------------------------------------------------------- translation
+//
+// `prime_run_fast` gets faster when the host compiles the modules offered here:
+//
+//   prime_jit_enable(table.length)            once after `prime_load`
+//   while ((len = prime_jit_build()) > 0)     now and then
+//     table.grow(prime_jit_table_end() - table.length), if it is too short
+//     instantiate the `len` bytes at prime_jit_ptr() with { e: { m: memory, t: table } }
+//     prime_jit_install()
+//
+// `table` is the exported `__indirect_function_table`.
+
+/// Start translating; `table` is the first table index the host sets aside.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_enable(table: u32) {
+    if let Some(soc) = unsafe { SOC.as_mut() } {
+        soc.enable_jit(table);
+    }
+}
+
+/// Make the next module. Returns its length, or 0 when there is nothing to do or
+/// the previous one is not installed yet.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_build() -> usize {
+    let Some(soc) = (unsafe { SOC.as_mut() }) else { return 0 };
+    let Some(mut jit) = soc.cpu.jit.take() else { return 0 };
+    let module = jit.build(&soc.cpu);
+    soc.cpu.jit = Some(jit);
+    let Some(module) = module else { return 0 };
+    let st = state();
+    st.jit_table_end = module.first + module.count;
+    st.jit = module.bytes;
+    st.jit.len()
+}
+
+/// The module made by [`prime_jit_build`].
+#[no_mangle]
+pub extern "C" fn prime_jit_ptr() -> *const u8 {
+    state().jit.as_ptr()
+}
+
+/// The table length that module needs.
+#[no_mangle]
+pub extern "C" fn prime_jit_table_end() -> u32 {
+    state().jit_table_end
+}
+
+/// That module is instantiated; start using it.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_install() {
+    if let Some(jit) = unsafe { SOC.as_mut() }.and_then(|soc| soc.cpu.jit.as_mut()) {
+        jit.install();
+    }
+}
+
+/// Number of regions translated since [`prime_jit_enable`].
+#[no_mangle]
+pub extern "C" fn prime_jit_regions() -> u32 {
+    machine().and_then(|soc| soc.cpu.jit.as_ref()).map_or(0, |jit| jit.regions())
 }
 
 /// Mirror of the CLI `--lenient` flag: skip an undecoded Thumb-2 word instead
@@ -980,42 +1078,42 @@ pub extern "C" fn prime_fb_blit(addr: u32, format: u32, stride: u32, w: u32, h: 
         return 1;
     }
     let src = &ram[off..off + need];
-    let hash = fnv1a(src);
-
+    let hash = window_hash(src, format, stride as u32);
     let st = state();
-    st.fb.resize(w as usize * h as usize * 4, 0);
-    let mut out = 0usize;
-    for row in 0..h as usize {
-        let line = row * stride;
-        for col in 0..w as usize {
-            let i = line + col * bpp;
-            let (r, g, b) = match format {
-                FB_RGB565 => {
-                    let px = u16::from_le_bytes([src[i], src[i + 1]]);
-                    let r = ((px >> 11) & 0x1f) as u32 * 255 / 31;
-                    let g = ((px >> 5) & 0x3f) as u32 * 255 / 63;
-                    let b = (px & 0x1f) as u32 * 255 / 31;
-                    (r as u8, g as u8, b as u8)
-                }
-                FB_BGRA8888 => (src[i + 2], src[i + 1], src[i]),
-                _ => (src[i], src[i + 1], src[i + 2]),
-            };
-            st.fb[out] = r;
-            st.fb[out + 1] = g;
-            st.fb[out + 2] = b;
-            st.fb[out + 3] = 255;
-            out += 4;
+    if st.fb_hash == hash && (st.fb_w, st.fb_h, st.fb_addr) == (w, h, addr) {
+        return 0;
+    }
+    st.fb_version = st.fb_version.wrapping_add(1);
+    (st.fb_w, st.fb_h, st.fb_addr, st.fb_hash) = (w, h, addr, hash);
+    st.fb.clear();
+    for line in src.chunks(stride) {
+        let line = &line[..min_stride];
+        match format {
+            FB_RGB565 => st.fb.extend(line.chunks_exact(2).flat_map(|px| {
+                let px = u16::from_le_bytes([px[0], px[1]]) as u32;
+                let scale = |value: u32, max: u32| (value * 255 / max) as u8;
+                [scale(px >> 11, 31), scale(px >> 5 & 0x3f, 63), scale(px & 0x1f, 31), 255]
+            })),
+            FB_BGRA8888 => {
+                st.fb.extend(line.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0], 255]))
+            }
+            _ => st.fb.extend(line.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2], 255])),
         }
     }
-    let geometry_changed = st.fb_w != w || st.fb_h != h || st.fb_addr != addr;
-    if geometry_changed || hash != st.fb_hash {
-        st.fb_version = st.fb_version.wrapping_add(1);
-    }
-    st.fb_w = w;
-    st.fb_h = h;
-    st.fb_addr = addr;
-    st.fb_hash = hash;
     0
+}
+
+/// Change detector for a framebuffer window: FNV-1a over its 32-bit words, the
+/// leftover bytes and how they are to be read.
+fn window_hash(src: &[u8], format: u32, stride: u32) -> u32 {
+    let words = src.chunks_exact(4);
+    let rest = words.remainder().iter().map(|byte| *byte as u32);
+    let words = words.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    // The rotation lets high bits reach the low ones, which multiplying alone
+    // does not.
+    words.chain(rest).chain([format, stride]).fold(0x811c_9dc5u32, |hash, word| {
+        (hash ^ word).wrapping_mul(0x0100_0193).rotate_left(13)
+    })
 }
 
 // ---------------------------------------------------------------- key matrix

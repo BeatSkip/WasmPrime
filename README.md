@@ -20,9 +20,12 @@ tools/              build helpers
 ## What runs today
 
 The firmware boots to a working calculator, natively and in the browser: first-run
-setup, Home, CAS, the application library, plots, keys and touch. It runs in real
-time, but with roughly 3% of the real CPU's power. What was checked, how, and what
-is still missing: `docs/evidence/2026-12-10-boot-to-home.md`.
+setup, Home, CAS, the application library, plots, Python, keys and touch. It runs in
+real time. In the browser hot ARM code is translated to WebAssembly, which on the
+development machine gives an estimated 60 to 80% of the real CPU's power.
+
+- What was checked, how, and what is still missing: `docs/evidence/2026-12-10-boot-to-home.md`
+- Speed and the translator: `docs/evidence/2026-12-10-translator.md`
 
 ## Try it
 

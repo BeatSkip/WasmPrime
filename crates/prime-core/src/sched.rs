@@ -196,6 +196,20 @@ impl Scheduler {
         self.slice = self.slice.saturating_sub(1);
     }
 
+    /// How many instructions the current thread may execute before
+    /// [`Scheduler::dispatch`] has to look again.
+    #[inline]
+    pub fn runway(&self) -> u32 {
+        let t = &self.threads[self.current];
+        if t.blocked || t.suspended || t.terminated { 0 } else { self.slice }
+    }
+
+    /// Account `n` executed instructions, at most [`Scheduler::runway`].
+    #[inline]
+    pub fn consume(&mut self, n: u32) {
+        self.slice -= n;
+    }
+
     /// Make a ready thread current, loading its context if it is not the one
     /// already on the CPU. `false` when every thread is blocked.
     #[inline]

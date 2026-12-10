@@ -23,6 +23,7 @@ cargo run --offline --release -q -p prime-cli -- --pack-disk workspace web\disk.
 if /i "%~1"=="--check" (
   node web\verify.mjs || goto :failed
   node web\page-check.mjs || goto :failed
+  node web\jit-check.mjs || goto :failed
   node web\calculator-check.mjs || goto :failed
   exit /b 0
 )

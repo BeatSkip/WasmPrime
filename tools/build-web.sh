@@ -29,4 +29,4 @@ echo "wasm   : $artifact -> web/prime_wasm.wasm"
 echo "bytes  : $(wc -c < web/prime_wasm.wasm)"
 echo "sha256 : $(sha256sum web/prime_wasm.wasm | cut -d' ' -f1)"
 echo
-echo "next   : node web/verify.mjs && node web/page-check.mjs && node web/calculator-check.mjs"
+echo "next   : node web/verify.mjs && node web/page-check.mjs && node web/jit-check.mjs && node web/calculator-check.mjs"

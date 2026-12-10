@@ -10,16 +10,19 @@ Start it with `run.cmd` in the repository root, or `tools/build-web.sh` and
 
 - **Input**: click or touch the keys and the screen, or type. Digits, operators,
   arrows, Enter, Backspace, Esc and Home map to their keys; a letter is sent as ALPHA
-  plus its key, so it comes out as a capital.
+  plus its key, so it comes out as a capital, or in Python as a small letter.
 - **Memory**: drive C: is saved in this browser (IndexedDB) within a second of a
   change. *Restart* keeps it, *Factory reset* erases it.
 - **Debug** (or `?debug` in the address): clock against real time, emulated MIPS and
   how that compares with a real Prime, CPU load, what this computer can do, frame rate,
-  screen updates, emulation time per frame. The CPU speed can be set there. It restarts
-  the calculator, because the firmware's clock counts instructions.
+  screen updates, emulation time per frame. The CPU speed can be set there;
+  *Automatic* follows what this computer can do.
 
 `calculator.js` is the page, `calculator-runtime.js` the pacing, input queue and
 statistics without any DOM, `calculator-check.mjs` the headless check of the latter.
+`Translator` in `machine.js` compiles the ARM code the core translated to wasm;
+`jit-check.mjs` compares it with the reference interpreter on random programs, and
+`bench.mjs` measures speed (`docs/evidence/2026-12-10-translator.md`).
 `disk.bin` is `workspace/` packed by `prime-run --pack-disk`, without the saved settings.
 
 ## The bring-up page (`lab.html`)
@@ -281,8 +284,8 @@ commands and the census is `docs/evidence/2026-12-06-followups-batch.md`):
 ### Freeze pin
 
 Current tree (2026-12-10): wasm sha256
-`a7475ebfb652bd9032df1842a59a8626020645a3dbf901077c3e099f65d769ea` (389,853 B),
-`verify.mjs` 40/40, `page-check.mjs` and `calculator-check.mjs` green, 37.1 MIPS.
+`1da31ef9611c31f012fc35c23e38a8ede3fbce9f4951c1a6e7ee03e9e70a1c25` (445,518 B),
+`verify.mjs` 40/40, `page-check.mjs`, `jit-check.mjs` and `calculator-check.mjs` green.
 The table above and the text below describe the previous pin.
 
 
@@ -345,7 +348,11 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_fb_blit` + geometry/version/hash | framebuffer reader (`RGB565 = 0`, `RGBA8888 = 1`, `BGRA8888 = 2`) |
 | `prime_send_key(code, down)` / `prime_send_touch(x, y, phase)` | real input for the firmware; 0 means its queue is full, send again later |
 | `prime_disk_attach/restore/save/ptr/version` | the calculator's drives as one archive |
-| `prime_set_steps_per_tick(n)` | emulated CPU speed, `n / 80` MIPS, before the first run |
+| `prime_set_steps_per_tick(n)` | emulated CPU speed, `n / 80` MIPS, at any time |
+| `prime_run_fast` | as `prime_run`, same result, without the instruction tail |
+| `prime_jit_enable/build/ptr/table_end/install/regions` | translated code; see `Translator` in `machine.js` |
+| `prime_fingerprint` | hash of the whole machine, to compare two ways of running |
+| `prime_clock_ms` | the calculator's clock since power-on |
 | `prime_idle_steps` | instructions skipped because every thread was waiting |
 | `prime_key_*` | 8×8 key matrix of the bring-up page (not delivered) |
 | `prime_scan_*` | RAM-change scan |

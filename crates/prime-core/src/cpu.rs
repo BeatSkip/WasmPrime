@@ -6,6 +6,7 @@
 //! increment can be driven by real firmware traces instead of guesses.
 
 use crate::bus::Bus;
+use crate::jit::{self, Jit};
 
 pub const MODE_USR: u32 = 0x10;
 pub const MODE_FIQ: u32 = 0x11;
@@ -65,6 +66,9 @@ pub struct Cpu {
     pub bus: Bus,
     itstate: u8,
     pub instructions: u64,
+    /// Instruction count and virtual time in µs at the last change of speed
+    /// ([`crate::Soc::set_speed`]).
+    pub clock_anchor: (u64, u64),
     pub vector_base: u32,
     /// One past the last loaded payload byte; execution beyond it is a wild branch.
     pub image_end: u32,
@@ -81,7 +85,26 @@ pub struct Cpu {
     /// them, so the trace shows how much of the wall is decode vs. semantics.
     pub lenient: bool,
     pub skipped: Vec<(u32, u32)>,
+    /// Translated code for [`Cpu::run_batch`]; see [`crate::jit`].
+    pub jit: Option<Box<Jit>>,
 }
+
+/// Per condition code, a bit for each value of the NZCV flags that passes it.
+const CONDITIONS: [u16; 16] = {
+    let mut table = [0u16; 16];
+    let mut flags = 0;
+    while flags < 16 {
+        let (n, z, c, v) = (flags & 8 != 0, flags & 4 != 0, flags & 2 != 0, flags & 1 != 0);
+        let pass = [z, c, n, v, c && !z, n == v, !z && n == v, true];
+        let mut i = 0;
+        while i < 8 {
+            table[2 * i + !pass[i] as usize] |= 1 << flags;
+            i += 1;
+        }
+        flags += 1;
+    }
+    table
+};
 
 fn bank_index(mode: u32) -> usize {
     match mode {
@@ -104,6 +127,7 @@ impl Cpu {
             bus,
             itstate: 0,
             instructions: 0,
+            clock_anchor: (0, 0),
             vector_base: entry & !0x3F,
             image_end: entry.wrapping_add(bus_len),
             last_exception: None,
@@ -113,6 +137,7 @@ impl Cpu {
             wait: Default::default(),
             lenient: false,
             skipped: Vec::new(),
+            jit: None,
         };
         cpu.r[15] = entry;
         cpu
@@ -220,17 +245,22 @@ impl Cpu {
 
     #[inline]
     fn set_flag(&mut self, f: u32, on: bool) {
-        if on {
-            self.cpsr |= f;
-        } else {
-            self.cpsr &= !f;
-        }
+        self.cpsr = self.cpsr & !f | if on { f } else { 0 };
     }
 
     #[inline]
     fn set_nz(&mut self, v: u32) {
-        self.set_flag(FLAG_N, v & 0x8000_0000 != 0);
-        self.set_flag(FLAG_Z, v == 0);
+        self.cpsr = self.cpsr & !(FLAG_N | FLAG_Z) | v & FLAG_N | ((v == 0) as u32) << 30;
+    }
+
+    /// N and Z from `v`, plus carry and overflow.
+    #[inline]
+    fn set_nzcv(&mut self, v: u32, carry: bool, overflow: bool) {
+        self.cpsr = self.cpsr & 0x0fff_ffff
+            | v & FLAG_N
+            | ((v == 0) as u32) << 30
+            | (carry as u32) << 29
+            | (overflow as u32) << 28;
     }
 
     #[inline]
@@ -280,28 +310,7 @@ impl Cpu {
     // ---- conditions and shifts ---------------------------------------------------
 
     fn cond_passed(&self, cond: u32) -> bool {
-        let n = self.flag(FLAG_N);
-        let z = self.flag(FLAG_Z);
-        let c = self.flag(FLAG_C);
-        let v = self.flag(FLAG_V);
-        match cond {
-            0x0 => z,
-            0x1 => !z,
-            0x2 => c,
-            0x3 => !c,
-            0x4 => n,
-            0x5 => !n,
-            0x6 => v,
-            0x7 => !v,
-            0x8 => c && !z,
-            0x9 => !c || z,
-            0xa => n == v,
-            0xb => n != v,
-            0xc => !z && n == v,
-            0xd => z || n != v,
-            0xe => true,
-            _ => false,
-        }
+        CONDITIONS[cond as usize] >> (self.cpsr >> 28) & 1 != 0
     }
 
     /// Immediate shift. Returns (result, carry out).
@@ -440,6 +449,123 @@ impl Cpu {
             return Ok(());
         }
         result
+    }
+
+    /// Execute up to `max` instructions with nothing but the CPU acting.
+    /// Returns how many, and where the stack pointer went bad if it did.
+    ///
+    /// It stops early before anything that needs [`Cpu::step`] and the machine
+    /// around it (services, mode changes, faults) and after a write
+    /// to the timer.
+    pub(crate) fn run_batch(&mut self, max: u32, mut sp: u32) -> (u32, Option<(u32, u32)>) {
+        let mut done = 0;
+        let mut bad_stack = None;
+        // Whether to look for translated code at the next instruction.
+        let mut arrived = true;
+        while done < max {
+            if self.thumb() {
+                let before = self.r[13];
+                if !self.batch_thumb() {
+                    break;
+                }
+                done += 1;
+                if self.r[13] != before || self.bus.timer_written {
+                    // Rare enough in Thumb code to leave the rest to the caller.
+                    if !self.stack_is_sound() {
+                        bad_stack = Some((self.bus.pc, before));
+                    }
+                    sp = self.r[13];
+                    if bad_stack.is_some() || self.bus.timer_written {
+                        break;
+                    }
+                }
+                arrived = true;
+                continue;
+            }
+            let pc = self.r[15] & !3;
+            // Translated code is stale from the moment the guest changes its code.
+            if arrived && max - done >= jit::MAX_BLOCK && !self.bus.code_written {
+                if let Some(slot) = self.jit.as_mut().and_then(|jit| jit.arrive(pc)) {
+                    let left = Jit::call(slot, self, max - done);
+                    sp = self.r[13];
+                    if left != max - done {
+                        self.instructions += (max - done - left) as u64;
+                        done = max - left;
+                        continue;
+                    }
+                    // It starts with something only the interpreter can do; the
+                    // instruction after that may be translated again.
+                } else {
+                    arrived = false;
+                }
+            }
+            if !self.in_image(pc) {
+                break;
+            }
+            let ins = self.bus.read32(pc);
+            let cond = ins >> 28;
+            if cond != 0xe && !self.cond_passed(cond) {
+                if cond == 0xf {
+                    break;
+                }
+                self.r[15] = pc.wrapping_add(4);
+                self.instructions += 1;
+                done += 1;
+                continue;
+            }
+            if needs_step(ins) {
+                break;
+            }
+            self.bus.pc = pc;
+            self.r[15] = pc.wrapping_add(4);
+            if self.arm_execute(ins, pc).is_err() {
+                self.r[15] = pc;
+                break;
+            }
+            self.instructions += 1;
+            done += 1;
+            arrived |= self.r[15] != pc.wrapping_add(4);
+            if self.r[13] != sp {
+                if !self.stack_is_sound() {
+                    bad_stack = Some((pc, sp));
+                    break;
+                }
+                sp = self.r[13];
+            }
+            if self.bus.timer_written {
+                break;
+            }
+        }
+        (done, bad_stack)
+    }
+
+    fn stack_is_sound(&self) -> bool {
+        let sp = self.r[13];
+        sp & 3 == 0 && (sp.wrapping_sub(self.bus.base) as usize) < self.bus.ram.len()
+    }
+
+    /// One Thumb instruction of a batch; `false` when it needs [`Cpu::step`].
+    fn batch_thumb(&mut self) -> bool {
+        let pc = self.r[15] & !1;
+        if !self.in_image(pc) {
+            return false;
+        }
+        let word = self.bus.read16(pc);
+        // Of the 32-bit encodings only BL and BLX: the others are not ARMv5 and
+        // can change the mode.
+        let wide = word >> 11 > 0b11100 && self.bus.read16(pc.wrapping_add(2)) & 0xc000 != 0xc000;
+        if word >> 8 == 0xdf || wide {
+            return false;
+        }
+        self.bus.pc = pc;
+        let itstate = self.itstate;
+        if self.step_thumb(pc).is_err() {
+            self.r[15] = pc;
+            self.itstate = itstate;
+            return false;
+        }
+        self.instructions += 1;
+        true
     }
 
     fn step_arm(&mut self, pc: u32) -> Result<(), Fault> {
@@ -873,17 +999,13 @@ impl Cpu {
             0xa => {
                 // CMP
                 let (res, c, v) = add_with_carry(a, !op2, true);
-                self.set_nz(res);
-                self.set_flag(FLAG_C, c);
-                self.set_flag(FLAG_V, v);
+                self.set_nzcv(res, c, v);
                 return Ok(());
             }
             0xb => {
                 // CMN
                 let (res, c, v) = add_with_carry(a, op2, false);
-                self.set_nz(res);
-                self.set_flag(FLAG_C, c);
-                self.set_flag(FLAG_V, v);
+                self.set_nzcv(res, c, v);
                 return Ok(());
             }
             0xc => {
@@ -917,9 +1039,7 @@ impl Cpu {
                     0x6 => add_with_carry(a, !op2, carry_in),
                     _ => add_with_carry(op2, !a, carry_in),
                 };
-                self.set_nz(result);
-                self.set_flag(FLAG_C, c);
-                self.set_flag(FLAG_V, v);
+                self.set_nzcv(result, c, v);
             }
         }
         if rd != 15 {
@@ -2026,9 +2146,7 @@ impl Cpu {
                 self.set_flag(FLAG_C, shifter_carry);
             } else {
                 let (_, c, v) = arithmetic_flags(op, a, op2, carry_in);
-                self.set_nz(result);
-                self.set_flag(FLAG_C, c);
-                self.set_flag(FLAG_V, v);
+                self.set_nzcv(result, c, v);
             }
         }
         if rd != 15 {
@@ -2084,9 +2202,7 @@ impl Cpu {
                 self.set_flag(FLAG_C, expand_carry);
             } else {
                 let (_, c, v) = arithmetic_flags(op, a, op2, carry_in);
-                self.set_nz(result);
-                self.set_flag(FLAG_C, c);
-                self.set_flag(FLAG_V, v);
+                self.set_nzcv(result, c, v);
             }
         }
         if rd != 15 {
@@ -2179,6 +2295,14 @@ fn arithmetic_flags(op: u32, a: u32, op2: u32, carry_in: bool) -> (u32, bool, bo
         0xe => add_with_carry(op2, !a, true),     // RSB
         _ => add_with_carry(a, op2, false),       // ADD / CMN
     }
+}
+
+/// Services, coprocessor instructions and MSR, which can change the mode.
+#[inline]
+fn needs_step(ins: u32) -> bool {
+    let msr = ins & 0x0db0_f000 == 0x0120_f000;
+    let bx = ins & 0x0fff_ffd0 == 0x012f_ff10; // BX and BLX share those bits
+    ins & 0x0c00_0000 == 0x0c00_0000 || (msr && !bx)
 }
 
 /// `a + b + carry` with ARM C/V flag semantics.

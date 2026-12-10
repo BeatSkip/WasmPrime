@@ -37,6 +37,7 @@
 //! control returns to `lr`.  Set [`Soc::besta_gates`] to `false` (CLI:
 //! `--no-gates`) to measure the machine without it.
 
+use crate::jit::Jit;
 use crate::bus::{Bus, LowSlot};
 use std::collections::BTreeMap;
 use crate::cpu::{Cpu, Fault};
@@ -407,7 +408,10 @@ impl Soc {
                 end = end.max(off + bytes.len());
             }
         }
-        let bus = Bus::new(base, ram);
+        let mut bus = Bus::new(base, ram);
+        if elf.code.start == base {
+            bus.code_len = elf.code.len().min(end);
+        }
         let mut cpu = Cpu::new(bus, elf.entry, end as u32);
         if image[24] & 0 == 0 && (elf.entry & 1) == 0 {
             // ELF32 ARM entry is even; PrimeShim's build is ARMv5TE code.
@@ -884,6 +888,116 @@ impl Soc {
         let mut report = self.report(stop.clone());
         report.snapshot = snapshot;
         report
+    }
+
+    /// [`Soc::run`] without the per-instruction diagnostics (`Cpu::tail`,
+    /// `sp_watch`): the machine ends in the same state, sooner. `true` when the
+    /// budget was reached, `false` on a fault (see [`Soc::last_fault`]).
+    ///
+    /// Stretches in which nothing but the CPU can act are executed in one go;
+    /// everything else (ticks, callbacks, services, thread switches, Thumb) goes
+    /// through [`Soc::step`].
+    pub fn run_fast(&mut self, max_steps: u64) -> bool {
+        let mut left = max_steps;
+        while left > 0 {
+            left -= self.batch(left);
+            if left == 0 {
+                break;
+            }
+            if let Err(fault) = self.step() {
+                self.last_fault = match fault {
+                    Fault::Unimplemented { .. } => 1,
+                    Fault::LeftImage { .. } => 2,
+                };
+                return false;
+            }
+            left -= 1;
+            left -= self.skip_idle(left);
+        }
+        true
+    }
+
+    /// Change how many instructions make one 80 µs tick, i.e. the speed of the
+    /// emulated CPU, at any time. The clock continues from where it is.
+    pub fn set_speed(&mut self, steps_per_tick: u32) {
+        self.cpu.clock_anchor = (self.cpu.instructions, crate::svc::clock_us(&self.cpu));
+        self.cpu.bus.timer.set_steps_per_tick(steps_per_tick);
+    }
+
+    /// Let [`Soc::run_fast`] translate hot code (see [`crate::jit`]). `table` is
+    /// the first function table index the host sets aside for it. The machine
+    /// must not move in memory afterwards.
+    pub fn enable_jit(&mut self, table: u32) {
+        // Translated code leaves stack repairs to the interpreter, which makes
+        // them only with the guard on.
+        if self.stack_guard && !self.cpu.bus.code_written {
+            self.cpu.jit = Jit::new(&self.cpu, table).map(Box::new);
+        }
+    }
+
+    /// Hash of everything the guest can observe. Two runs of the same machine
+    /// agree on it, whichever way they were executed.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = crate::feed::Fnv64::new();
+        for value in self.cpu.r.iter().chain([&self.cpu.cpsr]) {
+            hash.write(&value.to_le_bytes());
+        }
+        for value in [
+            self.cpu.instructions,
+            self.sched.idle_steps,
+            self.sched.switches(),
+            self.cpu.bus.timer.ticks(),
+            self.cpu.bus.mmio_reads,
+            self.cpu.bus.mmio_writes,
+            self.callback_delivered,
+            self.callback_suppressed,
+            self.svc_calls,
+            self.stack_repairs as u64,
+        ] {
+            hash.write(&value.to_le_bytes());
+        }
+        hash.write(&self.cpu.bus.ram);
+        hash.finish()
+    }
+
+    /// Execute up to `max` instructions during which no tick, callback or
+    /// thread switch can fall due. Returns how many.
+    fn batch(&mut self, max: u64) -> u64 {
+        let in_callback = !self.callback_frames.is_empty();
+        if (self.timer_pending > 0 && !in_callback) || self.cpu.bus.trace {
+            return 0;
+        }
+        let mut max = self.cpu.bus.timer.room(max.min(u32::MAX as u64)) as u32;
+        if !in_callback {
+            max = max.min(self.sched.runway());
+        }
+        if self.cpu.bus.code_written {
+            // Translated code assumes the code never changes.
+            self.cpu.jit = None;
+        }
+        let started = self.cpu.bus.timer.started();
+        self.cpu.bus.timer_written = false;
+        let sp_before = self.cpu.r[13];
+        let (done, bad_stack) = self.cpu.run_batch(max, sp_before);
+        if done == 0 {
+            return 0;
+        }
+        if self.cpu.bus.timer_written {
+            // The batch ended on a write that may have started or stopped the
+            // timer; that instruction already counts under the new setting.
+            self.cpu.bus.timer.pass(done as u64 - 1, started);
+            let cycle = self.cpu.bus.timer.on_step();
+            self.timer_pending += cycle as u32;
+        } else {
+            self.cpu.bus.timer.pass(done as u64, started);
+        }
+        if let Some((pc, sp_before)) = bad_stack {
+            self.stack_changed(pc, sp_before, self.cpu.mode(), false);
+        }
+        if !in_callback {
+            self.sched.consume(done);
+        }
+        done as u64
     }
 
     /// While every thread is blocked, pass time in one go up to the next tick

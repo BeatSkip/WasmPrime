@@ -126,6 +126,12 @@ pub struct Access {
 pub struct Bus {
     pub base: u32,
     pub ram: Vec<u8>,
+    /// Bytes at the start of `ram` that hold read-only code, as the ELF says.
+    pub code_len: usize,
+    /// Something was written into them after all.
+    pub code_written: bool,
+    /// The timer block was written to since this was last cleared.
+    pub timer_written: bool,
     /// Low-address register file (`0x0..0x1_0000`), one slot per aligned word.
     pub low: Vec<LowSlot>,
     /// The timer4 register block at `0x5100_0000` (a mapped device; see the
@@ -153,7 +159,8 @@ pub struct Bus {
     // ---- diagnostics --------------------------------------------------------
     /// Enable the recent-access ring and the `last_write` provenance table.
     pub trace: bool,
-    /// Monotonic counter of bus accesses (increments even when `trace` is off).
+    /// Monotonic counter of bus accesses; plain RAM traffic only counts while
+    /// `trace` is on.
     pub seq: u64,
     /// Most recent accesses, oldest first (bounded by [`Bus::recent_limit`]).
     pub recent: Vec<Access>,
@@ -178,6 +185,9 @@ impl Bus {
         Self {
             base,
             ram,
+            code_len: 0,
+            code_written: false,
+            timer_written: false,
             low: vec![LowSlot::default(); LOW_SLOTS],
             timer: TimerBlock::new(),
             mmio: BTreeMap::new(),
@@ -333,7 +343,6 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(byte) = self.ram.get(i) {
-                self.seq += 1;
                 return *byte as u32;
             }
         }
@@ -357,7 +366,6 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(Ok(bytes)) = self.ram.get(i..i.wrapping_add(2)).map(<[u8; 2]>::try_from) {
-                self.seq += 1;
                 return u16::from_le_bytes(bytes) as u32;
             }
         }
@@ -382,7 +390,6 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(Ok(bytes)) = self.ram.get(i..i.wrapping_add(4)).map(<[u8; 4]>::try_from) {
-                self.seq += 1;
                 return u32::from_le_bytes(bytes);
             }
         }
@@ -413,7 +420,7 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(byte) = self.ram.get_mut(i) {
-                self.seq += 1;
+                self.code_written |= i < self.code_len;
                 *byte = value as u8;
                 return;
             }
@@ -426,6 +433,7 @@ impl Bus {
             Region::Ram
         } else if let Some(off) = self.timer_offset(addr, 1) {
             self.note_mmio(addr & !3, true, 1, value);
+            self.timer_written = true;
             self.timer.write8(off, value as u8);
             Region::Mmio
         } else {
@@ -440,7 +448,7 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(bytes) = self.ram.get_mut(i..i.wrapping_add(2)) {
-                self.seq += 1;
+                self.code_written |= i < self.code_len;
                 bytes.copy_from_slice(&(value as u16).to_le_bytes());
                 return;
             }
@@ -454,6 +462,7 @@ impl Bus {
             Region::Ram
         } else if let Some(off) = self.timer_offset(addr, 2) {
             self.note_mmio(addr & !3, true, 2, value);
+            self.timer_written = true;
             self.timer.write16(off, value as u16);
             Region::Mmio
         } else {
@@ -468,7 +477,7 @@ impl Bus {
         if !self.trace && addr >= LOW_WINDOW {
             let i = addr.wrapping_sub(self.base) as usize;
             if let Some(bytes) = self.ram.get_mut(i..i.wrapping_add(4)) {
-                self.seq += 1;
+                self.code_written |= i < self.code_len;
                 bytes.copy_from_slice(&value.to_le_bytes());
                 return;
             }
@@ -481,6 +490,7 @@ impl Bus {
             Region::Ram
         } else if let Some(off) = self.timer_offset(addr, 4) {
             self.note_mmio(addr & !3, true, 4, value);
+            self.timer_written = true;
             self.timer.write32(off, value);
             Region::Mmio
         } else {

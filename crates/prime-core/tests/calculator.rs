@@ -107,3 +107,43 @@ fn a_fresh_calculator_walks_through_its_first_run_setup_in_english() {
         "language list, English home"
     );
 }
+
+/// `run_fast` is an optimisation, not another calculator: after the same input
+/// in uneven slices, and through a change of speed, every register and every
+/// byte of RAM agrees with the step-by-step reference.
+#[test]
+fn running_fast_changes_nothing() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut prints = Vec::new();
+    for fast in [false, true] {
+        let Some(mut soc) = calculator(false) else { return };
+        let mut go = |steps: u64| {
+            for slice in [1, steps / 7, steps - steps / 7 - 1] {
+                if fast {
+                    assert!(soc.run_fast(slice));
+                } else {
+                    assert!(matches!(soc.run(slice).stop, prime_core::StopReason::Budget));
+                }
+            }
+            soc.fingerprint()
+        };
+        let mut print = vec![go(20_000_000)];
+        for key in [KEY_1, KEY_PLUS, KEY_2, KEY_ENTER, KEY_APPS] {
+            for down in [true, false] {
+                assert!(svc::queue_key_event(key, down));
+                go(1_000_000);
+            }
+        }
+        print.push(go(5_000_000));
+        let before = svc::clock_ms(&soc.cpu);
+        soc.set_speed(4 * STEPS_PER_TICK);
+        assert_eq!(svc::clock_ms(&soc.cpu), before, "a change of speed does not move the clock");
+        for steps in [40_000_000, 777] {
+            assert!(if fast { soc.run_fast(steps) } else { matches!(soc.run(steps).stop, prime_core::StopReason::Budget) });
+        }
+        assert_eq!(svc::clock_ms(&soc.cpu) - before, 1_000, "40 MIPS for a second");
+        print.push(soc.fingerprint());
+        prints.push(print);
+    }
+    assert_eq!(prints[0], prints[1]);
+}
