@@ -34,11 +34,26 @@ pub enum Fault {
     LeftImage { pc: u32, reason: &'static str },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Bank {
     sp: u32,
     lr: u32,
     spsr: u32,
+}
+
+/// Guest-visible CPU execution state for one coroutine.
+///
+/// The bus and machine-wide counters are deliberately not included: guest
+/// threads share one address space, timer and instruction timeline. This
+/// snapshot does include every register bank and Thumb IT state, which must
+/// travel with the active thread when the scheduler switches contexts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuContext {
+    r: [u32; 16],
+    cpsr: u32,
+    banks: [Bank; 6],
+    itstate: u8,
+    last_exception: Option<(u32, u32)>,
 }
 
 pub struct Cpu {
@@ -96,6 +111,67 @@ impl Cpu {
         };
         cpu.r[15] = entry;
         cpu
+    }
+
+    /// Capture the guest execution state for a coroutine switch.
+    ///
+    /// The returned value is independent of the memory bus: all contexts share
+    /// this CPU's address space and instruction/timer timeline.
+    pub fn save_context(&self) -> CpuContext {
+        CpuContext {
+            r: self.r,
+            cpsr: self.cpsr,
+            banks: self.banks,
+            itstate: self.itstate,
+            last_exception: self.last_exception,
+        }
+    }
+
+    /// Restore a context previously captured from a compatible CPU.
+    ///
+    /// This does not rewind instruction counts, memory, timer state, traces or
+    /// service census data; those are machine-wide and remain shared across
+    /// guest threads.
+    pub fn restore_context(&mut self, context: CpuContext) {
+        self.r = context.r;
+        self.cpsr = context.cpsr;
+        self.banks = context.banks;
+        self.itstate = context.itstate;
+        self.last_exception = context.last_exception;
+        self.bus.pc = self.r[15];
+    }
+
+    /// Build a clean initial context for an HLE-created guest coroutine.
+    ///
+    /// The new thread shares this CPU's mode/flags and address space, but gets
+    /// zeroed general registers, an independent stack pointer and fresh banks.
+    /// The low bit of `entry` selects ARM/Thumb as for a function pointer.
+    pub fn new_thread_context(&self, entry: u32, argument: u32, stack_top: u32) -> CpuContext {
+        let mut cpsr = self.cpsr;
+        if entry & 1 != 0 {
+            cpsr |= FLAG_T;
+        } else {
+            cpsr &= !FLAG_T;
+        }
+        let banks = [
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+            Bank { sp: stack_top, lr: 0, spsr: cpsr },
+        ];
+        let mut r = [0; 16];
+        r[0] = argument;
+        r[13] = stack_top;
+        r[15] = entry & !1;
+        CpuContext {
+            r,
+            cpsr,
+            banks,
+            itstate: 0,
+            last_exception: None,
+        }
     }
 
     // ---- register / flag helpers -------------------------------------------------
@@ -2033,4 +2109,68 @@ fn add_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool, bool) {
     let sres = sa + sb + carry as i64;
     let v = sres > i32::MAX as i64 || sres < i32::MIN as i64;
     (result, c, v)
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn cpu() -> Cpu {
+        Cpu::new(Bus::new(0x1000, vec![0; 0x1000]), 0x1000, 0x1000)
+    }
+
+    #[test]
+    fn context_round_trip_preserves_banks_itstate_and_exception_state() {
+        let mut cpu = cpu();
+        cpu.r[0] = 0xfeed_beef;
+        cpu.r[13] = 0x1f00;
+        cpu.r[14] = 0x1234_5678;
+        cpu.r[15] = 0x1abc;
+        cpu.cpsr = MODE_SVC | FLAG_T | FLAG_N | FLAG_C;
+        cpu.banks[2] = Bank { sp: 0x1d00, lr: 0xdead_beef, spsr: 0x6000_0092 };
+        cpu.banks[5] = Bank { sp: 0x1c00, lr: 0xcafe_0001, spsr: 0x2000_0013 };
+        cpu.itstate = 0x9c;
+        cpu.last_exception = Some((MODE_IRQ, 0x18));
+        let expected = cpu.save_context();
+
+        cpu.r = [0xaaaa_aaaa; 16];
+        cpu.cpsr = MODE_USR;
+        cpu.banks = [Bank::default(); 6];
+        cpu.itstate = 0;
+        cpu.last_exception = None;
+        cpu.restore_context(expected);
+
+        assert_eq!(cpu.save_context(), expected);
+        assert_eq!(cpu.bus.pc, 0x1abc, "bus instruction address follows restored PC");
+    }
+
+    #[test]
+    fn new_thread_context_sets_argument_stack_and_interworking_state() {
+        let mut cpu = cpu();
+        cpu.cpsr = MODE_SVC | FLAG_C;
+        let thumb = cpu.new_thread_context(0x1801, 0xfeed, 0x1f00);
+        assert_eq!(thumb.r[0], 0xfeed);
+        assert_eq!(thumb.r[13], 0x1f00);
+        assert_eq!(thumb.r[15], 0x1800);
+        assert_eq!(thumb.cpsr & (0x1f | FLAG_T), MODE_SVC | FLAG_T);
+        assert!(thumb.r[1..13].iter().all(|value| *value == 0));
+        assert_eq!(thumb.banks[2].sp, 0x1f00);
+
+        let arm = cpu.new_thread_context(0x1800, 7, 0x1e00);
+        assert_eq!(arm.r[15], 0x1800);
+        assert_eq!(arm.cpsr & FLAG_T, 0);
+        assert_eq!(arm.cpsr & FLAG_C, FLAG_C);
+    }
+
+    #[test]
+    fn context_restore_does_not_rewind_shared_machine_state() {
+        let mut cpu = cpu();
+        let saved = cpu.save_context();
+        cpu.bus.write32(0x1100, 0x8765_4321);
+        cpu.instructions = 17;
+        cpu.restore_context(saved);
+
+        assert_eq!(cpu.bus.read32(0x1100), 0x8765_4321);
+        assert_eq!(cpu.instructions, 17);
+    }
 }

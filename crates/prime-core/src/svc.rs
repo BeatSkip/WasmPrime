@@ -153,6 +153,8 @@
 //! 0x10038 lcalloc             (n,size) → n*size zeroed bytes
 //! 0x10039 lrealloc            (ptr,size) → resized block, old bytes preserved
 //! 0x1003a _lfree              (ptr) → ptr; last block rolls the bump pointer back
+//! 0x1003f GetEvent             (event*) → writes the 124-byte UI packet; key/touch
+//!                              packets come from the deterministic input queue
 //! 0x100a5 GetSysTime          (struct*) → struct*, 8 consecutive u16 fields
 //!                              (2-byte stride), from the feed's rtc_epoch_secs
 //!                              (see below)
@@ -792,6 +794,7 @@ pub fn reset() {
         st.clear();
         st.settings = Settings::default();
     });
+    INPUT_QUEUE.with(|queue| queue.borrow_mut().clear());
     WORKSPACE.with(|cell| *cell.borrow_mut() = None);
 }
 
@@ -873,6 +876,99 @@ pub fn workspace_contains_dir(dos_path: &str) -> bool {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
+
+/// The reference UI event ABI has a 28-byte header and eight 12-byte entries.
+pub const UI_EVENT_PACKET_BYTES: usize = 124;
+const UI_EVENT_QUEUE_CAPACITY: usize = 8;
+const UI_EVENT_KEY_BATCH: u32 = 0x0010_0010;
+const UI_EVENT_TOUCH: u32 = 0x0000_000f;
+const UI_EVENT_INDICATOR_TIMER: u32 = 0x0000_0020;
+const UI_EVENT_KEY: u32 = 0x0000_0010;
+const UI_EVENT_KEY_UP: u32 = 0x0010_0000;
+const UI_EVENT_TOUCH_BEGIN: u32 = 1;
+const UI_EVENT_TOUCH_MOVE: u32 = 2;
+const UI_EVENT_TOUCH_END: u32 = 8;
+
+/// Touch phase encoded in a GetEvent multipress entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Begin,
+    Move,
+    End,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UiEventPacket {
+    bytes: [u8; UI_EVENT_PACKET_BYTES],
+}
+
+impl UiEventPacket {
+    fn zeroed(event_type: u32) -> Self {
+        let mut packet = Self { bytes: [0; UI_EVENT_PACKET_BYTES] };
+        packet.put_u32(4, event_type);
+        packet
+    }
+
+    fn put_u16(&mut self, offset: usize, value: u16) {
+        self.bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(&mut self, offset: usize, value: u32) {
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn key(code: u16, down: bool) -> Self {
+        let mut packet = Self::zeroed(UI_EVENT_KEY_BATCH);
+        packet.put_u16(24, 1); // available_multipress_events
+        packet.put_u32(28, if down { UI_EVENT_KEY } else { UI_EVENT_KEY_UP });
+        packet.put_u16(34, code); // first entry's key_code0 (+6)
+        packet
+    }
+
+    fn touch(events: &[(u16, u16, u16, TouchPhase)]) -> Self {
+        let mut packet = Self::zeroed(UI_EVENT_TOUCH);
+        packet.put_u16(24, events.len() as u16);
+        for (i, &(finger_id, x, y, phase)) in events.iter().enumerate() {
+            let base = 28 + i * 12;
+            packet.put_u32(base, match phase {
+                TouchPhase::Begin => UI_EVENT_TOUCH_BEGIN,
+                TouchPhase::Move => UI_EVENT_TOUCH_MOVE,
+                TouchPhase::End => UI_EVENT_TOUCH_END,
+            });
+            packet.put_u16(base + 4, finger_id);
+            packet.put_u16(base + 6, x);
+            packet.put_u16(base + 8, y);
+        }
+        packet
+    }
+}
+
+/// Enqueue one key press/release for the guest's `SDKLIB_GetEvent` pump.
+///
+/// `true` means accepted. As in PrimeShim's bounded queue, a full queue drops
+/// the new event rather than evicting an older, already-recorded input.
+pub fn queue_key_event(code: u16, down: bool) -> bool {
+    enqueue_input_packet(UiEventPacket::key(code, down))
+}
+
+/// Enqueue one packet containing one to eight touch updates.
+pub fn queue_touch_events(events: &[(u16, u16, u16, TouchPhase)]) -> bool {
+    if events.is_empty() || events.len() > 8 {
+        return false;
+    }
+    enqueue_input_packet(UiEventPacket::touch(events))
+}
+
+fn enqueue_input_packet(packet: UiEventPacket) -> bool {
+    INPUT_QUEUE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        if queue.len() >= UI_EVENT_QUEUE_CAPACITY {
+            return false;
+        }
+        queue.push_back(packet);
+        true
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1260,6 +1356,8 @@ struct State {
     call_seq: u32,
     /// Machine identity pushed before the boot (`set_settings`).
     settings: Settings,
+    /// Next virtual millisecond at which an idle indicator event may be emitted.
+    next_indicator_ms: u64,
 }
 
 impl State {
@@ -1302,6 +1400,7 @@ impl State {
             slots: Vec::new(),
             call_seq: 0,
             settings: Settings::default(),
+            next_indicator_ms: 1000,
         }
     }
 
@@ -1317,6 +1416,16 @@ impl State {
         *self = State::new();
         self.generation = generation;
         self.settings = settings;
+    }
+
+    fn take_indicator_if_due(&mut self, now_ms: u64) -> Option<UiEventPacket> {
+        if now_ms >= self.next_indicator_ms {
+            // One catch-up heartbeat, then schedule from this virtual instant;
+            // a long sleep does not produce a burst of stale indicators.
+            self.next_indicator_ms = now_ms.saturating_add(1000);
+            return Some(UiEventPacket::zeroed(UI_EVENT_INDICATOR_TIMER));
+        }
+        None
     }
 
     fn usage(&self) -> Vec<ServiceUse> {
@@ -1919,6 +2028,16 @@ thread_local! {
 }
 
 thread_local! {
+    /// Host/feed input is staged independently of the lazy per-CPU service-state
+    /// reset, so events queued before the first guest SVC are not lost.
+    static INPUT_QUEUE: RefCell<VecDeque<UiEventPacket>> = RefCell::new(VecDeque::new());
+}
+
+fn take_queued_input() -> Option<UiEventPacket> {
+    INPUT_QUEUE.with(|queue| queue.borrow_mut().pop_front())
+}
+
+thread_local! {
     /// The workspace the filesystem services serve: loaded once by the driver
     /// ([`Vfs::from_dir`]) and owned by the service layer from
     /// [`attach_workspace`] on. `None` means no disks are attached and every
@@ -1934,6 +2053,16 @@ thread_local! {
 /// attaches once and boots.
 pub fn attach_workspace(vfs: Vfs) {
     WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
+}
+
+/// Start of the HLE object arena, after synchronizing this CPU's per-boot state.
+/// The coroutine scheduler uses the adjacent free DRAM below it for guest stacks.
+pub fn hle_arena_start(cpu: &mut Cpu) -> u32 {
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.sync(cpu);
+        st.arena_start
+    })
 }
 
 /// Live directory enumerations (`_wfindfirst` handles), for tests and reports.
@@ -2151,6 +2280,7 @@ mod s {
     pub const LCALLOC: u32 = 0x10038;
     pub const LREALLOC: u32 = 0x10039;
     pub const LFREE: u32 = 0x1003a;
+    pub const GET_EVENT: u32 = 0x1003f;
     // P3 display & GDI pane services (interruptmap.txt:103-152, 710)
     pub const SET_TRANSPARENT_COLOR: u32 = 0x10065;
     pub const GET_TRANSPARENT_COLOR: u32 = 0x10066;
@@ -2215,6 +2345,23 @@ mod s {
     pub const DEVICE_IO_CONTROL: u32 = 0x102ac;
     pub const CLOSE_HANDLE: u32 = 0x102ad;
     pub const WMKDIR: u32 = 0x10277;
+}
+
+// ---- guest memory helpers ------------------------------------------------
+
+/// Copy bytes only into the mapped RAM window, never into the MMIO/low-register
+/// regions. Returns false for NULL, overflowing, or out-of-range pointers.
+fn write_guest_bytes(cpu: &mut Cpu, addr: u32, bytes: &[u8]) -> bool {
+    let Some(end) = addr.checked_add(bytes.len() as u32) else {
+        return false;
+    };
+    let ram_end = cpu.bus.base.wrapping_add(cpu.bus.ram.len() as u32);
+    if addr < cpu.bus.base || end > ram_end {
+        return false;
+    }
+    let offset = (addr - cpu.bus.base) as usize;
+    cpu.bus.ram[offset..offset + bytes.len()].copy_from_slice(bytes);
+    true
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -3644,6 +3791,16 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             // `_lfree` returns the pointer it was given (primeu2 does the same).
             (a0, true)
         }
+        s::GET_EVENT => {
+            let now_ms = st.slept_ms.saturating_add(cpu.instructions / 1000);
+            let packet = take_queued_input()
+                .or_else(|| st.take_indicator_if_due(now_ms))
+                .unwrap_or_else(|| UiEventPacket::zeroed(0));
+            write_guest_bytes(cpu, a0, &packet.bytes);
+            // GetEvent's references return 0; an empty queue writes INVALID
+            // until the scheduler can actually block this guest thread.
+            (0, true)
+        }
 
         // ---- time ---------------------------------------------------------
         s::GET_SYS_TIME => {
@@ -4186,6 +4343,9 @@ pub fn state(number: u32) -> ServiceState {
         s::OS_PEEK_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:689" },
         s::OS_GET_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:709" },
         s::OS_CLOSE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:729" },
+
+        // ---- input events (packet bytes match the references; scheduler blocking is pending P5)
+        s::GET_EVENT => Invented { reference: "refs/primeshim/src/system_shim.c:697-771 and refs/primeu2/PrimU/svc_system.cpp:585-635 (124-byte ui_event_prime_s packets and event type values are implemented; empty-queue blocking/wakeup is pending the coroutine scheduler)" },
 
         // ---- interrupts
         s::INTERRUPT_INITIALIZE => Ported { reference: "refs/primeshim/src/timer.c:162-175 (stores the callback fn and sets g_irq_enabled = true; we gate the mask to TIMER_IRQ — the reference has exactly one irq)" },
