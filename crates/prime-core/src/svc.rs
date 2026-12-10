@@ -1453,19 +1453,7 @@ impl State {
         // Stamp the CPU so the *next* boot (a fresh `Soc`, hence `svc_heap`
         // back to 0) is detectable as a new machine.
         cpu.svc_heap = GENERATION;
-        let base = cpu.bus.base;
-        let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
-        // Keep the arena below the firmware stack and above the image, so an
-        // object pointer can never alias code or the guest's own stack.
-        let mut end = ram_end.saturating_sub(STACK_RESERVE);
-        let mut start = end.saturating_sub(ARENA_BYTES);
-        let floor = cpu.image_end.max(base);
-        if start < floor {
-            start = floor;
-        }
-        if end <= start {
-            end = start.saturating_add(ARENA_BYTES);
-        }
+        let (start, end) = arena_bounds(cpu);
         self.arena_start = start;
         self.arena_end = end;
         self.bump = start;
@@ -2055,14 +2043,22 @@ pub fn attach_workspace(vfs: Vfs) {
     WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
 }
 
-/// Start of the HLE object arena, after synchronizing this CPU's per-boot state.
-/// The coroutine scheduler uses the adjacent free DRAM below it for guest stacks.
-pub fn hle_arena_start(cpu: &mut Cpu) -> u32 {
-    STATE.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.sync(cpu);
-        st.arena_start
-    })
+/// The HLE object arena `[start, end)` for this CPU's memory map.
+///
+/// A pure function of the map: the scheduler places guest stacks below `start`
+/// while the machine is still being built, and must not touch the per-boot
+/// service state (which initialises lazily, on the first dispatch) to learn it.
+pub(crate) fn arena_bounds(cpu: &Cpu) -> (u32, u32) {
+    let base = cpu.bus.base;
+    let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
+    // Keep the arena below the firmware stack and above the image, so an
+    // object pointer can never alias code or the guest's own stack.
+    let mut end = ram_end.saturating_sub(STACK_RESERVE);
+    let start = end.saturating_sub(ARENA_BYTES).max(cpu.image_end.max(base));
+    if end <= start {
+        end = start.saturating_add(ARENA_BYTES);
+    }
+    (start, end)
 }
 
 /// Live directory enumerations (`_wfindfirst` handles), for tests and reports.

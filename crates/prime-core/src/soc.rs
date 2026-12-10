@@ -518,7 +518,7 @@ impl Soc {
             create_inhibit: 0,
         };
         soc.install_init_frame();
-        soc.thread_stack_cursor = crate::svc::hle_arena_start(&mut soc.cpu).saturating_sub(GUEST_STACK_GAP);
+        soc.thread_stack_cursor = crate::svc::arena_bounds(&soc.cpu).0.saturating_sub(GUEST_STACK_GAP);
         soc
     }
 
@@ -734,7 +734,7 @@ impl Soc {
                 let argument = self.cpu.bus.read32(handle + 0x1c);
                 let requested = self.cpu.bus.read32(handle + 0x24);
                 let flags = self.cpu.bus.read16(handle + 0x20);
-                let priority = self.cpu.bus.read16(handle + 0x22);
+                let priority = self.cpu.bus.read16(handle + 0x22) as u16;
                 let size = requested.max(DEFAULT_GUEST_STACK_BYTES).saturating_add(7) & !7;
                 let ram_end = self.cpu.bus.base.wrapping_add(self.cpu.bus.ram.len() as u32);
                 let low = match self.thread_stack_cursor.checked_sub(size) {
