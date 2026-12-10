@@ -447,19 +447,19 @@ async function main() {
 
   // ---------------------------------------------------------------- page wiring
   // Cheap static mirror of "does the page have what app.js expects": every
-  // $('id') in app.js must exist in index.html, and every local asset URL the
+  // $('id') in app.js must exist in lab.html, and every local asset URL the
   // page or skin references must be on disk.
   say('');
   const [appSource, machineSource, htmlSource, skinSource] = await Promise.all([
     readFile(join(here, 'app.js'), 'utf8'),
     readFile(join(here, 'machine.js'), 'utf8'),
-    readFile(join(here, 'index.html'), 'utf8'),
+    readFile(join(here, 'lab.html'), 'utf8'),
     readFile(join(here, 'assets/skin.primeskin'), 'utf8'),
   ]);
   const usedIds = [...new Set([...appSource.matchAll(/\$\('([A-Za-z0-9_]+)'\)/g)].map((m) => m[1]))];
   const declaredIds = new Set([...htmlSource.matchAll(/id="([A-Za-z0-9_]+)"/g)].map((m) => m[1]));
   const missingIds = usedIds.filter((id) => !declaredIds.has(id));
-  check('every element app.js touches exists in index.html', missingIds.length === 0,
+  check('every element app.js touches exists in lab.html', missingIds.length === 0,
     missingIds.length ? `missing: ${missingIds.join(', ')}` : `${usedIds.length} ids bound`);
 
   const referenced = new Set();
@@ -482,7 +482,7 @@ async function main() {
   // ---------------------------------------------------------------- inventory
   say('');
   const inventory = [];
-  for (const relative of ['prime_wasm.wasm', FIRMWARE.elf.url, FIRMWARE.img.url, 'index.html', 'app.js', 'machine.js', 'verify.mjs', 'assets/prime_med.png', 'assets/prime_med_pressed.png', 'assets/skin.primeskin']) {
+  for (const relative of ['prime_wasm.wasm', FIRMWARE.elf.url, FIRMWARE.img.url, 'lab.html', 'app.js', 'machine.js', 'verify.mjs', 'assets/prime_med.png', 'assets/prime_med_pressed.png', 'assets/skin.primeskin']) {
     try {
       const info = await stat(join(here, relative));
       inventory.push({ file: relative, bytes: info.size });

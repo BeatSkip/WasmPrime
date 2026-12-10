@@ -2091,6 +2091,11 @@ pub fn attach_workspace(vfs: Vfs) {
     WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
 }
 
+/// Look at (or change) the attached workspace; `None` when there is none.
+pub fn with_workspace<R>(f: impl FnOnce(&mut Vfs) -> R) -> Option<R> {
+    WORKSPACE.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
 /// The HLE object arena `[start, end)` for this CPU's memory map.
 ///
 /// A pure function of the map: the scheduler places guest stacks below `start`

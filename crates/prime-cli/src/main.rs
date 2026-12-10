@@ -39,6 +39,7 @@
 //! | `--steps-per-tick N` | instructions per timer tick, i.e. the timer ratio (default 80) |
 //! | `--feed PATH` | replay a recorded feed (refused if it names another workspace or image) |
 //! | `--feed-write PATH` | write the feed this run used |
+//! | `--pack-disk DIR OUT` | pack DIR as a factory-fresh disk archive for the web page, and exit |
 //!
 //! # Case study: "why is pc 0?"
 //!
@@ -1957,13 +1958,25 @@ fn main() {
             "--feed-write" => {
                 feed_write = Some(args.next().expect("--feed-write needs a path"));
             }
+            "--pack-disk" => {
+                let dir = args.next().expect("--pack-disk needs a directory");
+                let out = args.next().expect("--pack-disk needs an output path");
+                let mut vfs = prime_core::Vfs::from_dir(std::path::Path::new(&dir))
+                    .unwrap_or_else(|e| panic!("cannot read {dir}: {e}"));
+                vfs.forget_settings();
+                let archive = vfs.to_archive(None);
+                fs::write(&out, &archive).unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
+                println!("disk   : {dir} -> {out} ({} bytes)", archive.len());
+                return;
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: prime-run <image> [--steps N] [--lenient] [--regs] [--no-why]\n\
                      \x20                [--tail N] [--trace N] [--trace-all] [--no-gates]\n\
                      \x20                [--watch REG] [--entry HEX] [--thumb] [--dump ADDR:LEN]\n\
                      \x20                [--hle-report] [--steps-per-tick N]\n\
-                     \x20                [--feed PATH] [--feed-write PATH]"
+                     \x20                [--feed PATH] [--feed-write PATH]\n\
+                     \x20      prime-run --pack-disk DIR OUT"
                 );
                 return;
             }

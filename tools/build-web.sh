@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the wasm artifact the page loads, copy it into web/, and print its hash.
+# Build the wasm artifact the pages load, copy it into web/, print its hash, and
+# pack workspace/ into web/disk.bin. (run.cmd does the same on Windows.)
 #
 #   tools/build-web.sh              # release build
 #   tools/build-web.sh --debug      # readable wasm for debugging
@@ -23,8 +24,9 @@ cd "$root"
 cargo build --offline --target wasm32-unknown-unknown -p prime-wasm ${profile:+--$profile}
 artifact="target/wasm32-unknown-unknown/$profile/prime_wasm.wasm"
 cp "$artifact" web/prime_wasm.wasm
+cargo run --offline --release -q -p prime-cli -- --pack-disk workspace web/disk.bin
 echo "wasm   : $artifact -> web/prime_wasm.wasm"
 echo "bytes  : $(wc -c < web/prime_wasm.wasm)"
 echo "sha256 : $(sha256sum web/prime_wasm.wasm | cut -d' ' -f1)"
 echo
-echo "next   : node web/verify.mjs && node web/page-check.mjs"
+echo "next   : node web/verify.mjs && node web/page-check.mjs && node web/calculator-check.mjs"

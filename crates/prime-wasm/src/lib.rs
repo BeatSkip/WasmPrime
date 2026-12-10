@@ -58,16 +58,24 @@
 //! actually changed, so a 60 fps loop can skip the canvas upload on identical
 //! frames. See `web/README.md` for the address-pointing recipe.
 //!
-//! Input (`prime_key_*`): an 8x8 bit matrix captured in the host ABI layer.
-//! No firmware reads it yet — the SoC model has no keypad controller, so the
-//! page and this crate both label it "captured, not yet delivered".
+//! Input (`prime_send_key`, `prime_send_touch`): events for the firmware's own
+//! `GetEvent` queue. The queue is short; a 0 means "full, send it again later".
+//!
+//! Disks (`prime_disk_*`): the calculator's drives as one archive
+//! (`Vfs::to_archive`). They stay attached across `prime_load`, like flash
+//! across a reset.
+//!
+//! Key matrix (`prime_key_*`): an 8x8 bit matrix for the bring-up page, kept in
+//! the host ABI layer. The firmware never reads a matrix, so nothing here
+//! reaches it; use `prime_send_key` for that.
 //!
 //! Framebuffer search (`prime_scan_*`): snapshot per-64-byte-block checksums of
 //! RAM, run the firmware, then rank RAM windows by how many bytes changed.
 //! That is how the real LCD buffer gets located once the OS starts drawing.
 
 use prime_core::soc::StopReason;
-use prime_core::Soc;
+use prime_core::svc::{self, TouchPhase};
+use prime_core::{Soc, Vfs};
 use std::slice;
 
 #[allow(static_mut_refs)]
@@ -133,6 +141,8 @@ struct State {
     /// after each `prime_run` (the same build-once, index-by-row pattern;
     /// the census they sit beside rebuilds lazily — see [`State::hle`]).
     blocks: Vec<prime_core::svc::WaitStat>,
+    /// The archive [`prime_disk_save`] made last.
+    disk: Vec<u8>,
 }
 
 impl State {
@@ -156,6 +166,7 @@ impl State {
             hle: Vec::new(),
             hle_stale: false,
             blocks: Vec::new(),
+            disk: Vec::new(),
         }
     }
 }
@@ -276,11 +287,8 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
             st.hle_stale = false;
             st.blocks.clear();
             st.keys = [0u8; 8];
-            // The wasm boot runs at the core's default tick ratio (80 steps
-            // per tick): the page exposes no ratio knob (YAGNI, spec §8.4),
-            // and applying the default explicitly keeps a future
-            // `TimerBlock::new()` change from silently re-clocking the page's
-            // timer.
+            // Boot at the core's default tick ratio; the calculator page picks
+            // a faster one with `prime_set_steps_per_tick` before running.
             soc.cpu
                 .bus
                 .timer
@@ -324,6 +332,101 @@ pub extern "C" fn prime_ram_base() -> u32 {
         Some(soc) => soc.cpu.bus.base,
         None => state().image_base,
     }
+}
+
+// ---------------------------------------------------------------- disks
+
+/// Copy of the `len` bytes staged at `ptr`, unpacked as a disk archive.
+fn staged_disk(ptr: *const u8, len: usize) -> Option<Vfs> {
+    if ptr.is_null() {
+        return None;
+    }
+    Vfs::from_archive(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Attach the disks in the archive at `ptr`. Returns 0, or 1 if it is malformed.
+#[no_mangle]
+pub extern "C" fn prime_disk_attach(ptr: *const u8, len: usize) -> u32 {
+    match staged_disk(ptr, len) {
+        Some(vfs) => {
+            svc::attach_workspace(vfs);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// Replace the drives contained in the archive at `ptr` and keep the others.
+/// Returns 0, or 1 if it is malformed or no disk is attached.
+#[no_mangle]
+pub extern "C" fn prime_disk_restore(ptr: *const u8, len: usize) -> u32 {
+    let restored = staged_disk(ptr, len).and_then(|saved| svc::with_workspace(|vfs| vfs.adopt(saved)));
+    restored.is_none() as u32
+}
+
+/// Changes whenever the firmware changed a disk.
+#[no_mangle]
+pub extern "C" fn prime_disk_version() -> u64 {
+    svc::with_workspace(|vfs| vfs.version()).unwrap_or(0)
+}
+
+/// Pack the user's drive (`C:`) and return the archive's length; the bytes are
+/// at [`prime_disk_ptr`] until the next call.
+#[no_mangle]
+pub extern "C" fn prime_disk_save() -> usize {
+    let st = state();
+    st.disk = svc::with_workspace(|vfs| vfs.to_archive(Some('C'))).unwrap_or_default();
+    st.disk.len()
+}
+
+#[no_mangle]
+pub extern "C" fn prime_disk_ptr() -> *const u8 {
+    state().disk.as_ptr()
+}
+
+// ---------------------------------------------------------------- time
+
+/// Set how many instructions make one 80 µs timer tick, i.e. the speed of the
+/// emulated CPU: `steps / 80` MIPS. Call it between `prime_load` and the first
+/// `prime_run`; later, the calculator's clock would jump. 0 = done, 1 = refused.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_set_steps_per_tick(steps: u32) -> u32 {
+    match unsafe { SOC.as_mut() } {
+        Some(soc) if steps > 0 && soc.cpu.instructions == 0 => {
+            soc.cpu.bus.timer.set_steps_per_tick(steps);
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// How many of [`prime_instructions`] were skipped because every firmware
+/// thread was waiting.
+#[no_mangle]
+pub extern "C" fn prime_idle_steps() -> u64 {
+    machine().map_or(0, |soc| soc.sched.idle_steps)
+}
+
+// ---------------------------------------------------------------- input
+
+/// Send a key press (`down` != 0) or release, by firmware keycode. Returns 1,
+/// or 0 when the firmware's event queue is full.
+#[no_mangle]
+pub extern "C" fn prime_send_key(code: u32, down: u32) -> u32 {
+    svc::queue_key_event(code as u16, down != 0) as u32
+}
+
+/// Send one finger's touch at LCD pixel `x`,`y`: `phase` 0 begin, 1 move,
+/// 2 end. Returns 1, or 0 when the queue is full.
+#[no_mangle]
+pub extern "C" fn prime_send_touch(x: u32, y: u32, phase: u32) -> u32 {
+    let phase = match phase {
+        0 => TouchPhase::Begin,
+        1 => TouchPhase::Move,
+        _ => TouchPhase::End,
+    };
+    svc::queue_touch_events(&[(0, x as u16, y as u16, phase)]) as u32
 }
 
 // ---------------------------------------------------------------- execution

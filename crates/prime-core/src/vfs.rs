@@ -79,20 +79,114 @@ pub struct Vfs {
     /// Lookup ignores case, but enumeration must not: the firmware matches its
     /// own extensions (`.hpapp`, `.hpprgm`) case-sensitively.
     names: BTreeMap<String, String>,
+    /// Counts changes since loading; see [`Vfs::version`].
+    version: u64,
 }
+
+/// First bytes of a disk archive ([`Vfs::to_archive`]).
+const ARCHIVE_MAGIC: &[u8; 8] = b"PRIMEDSK";
 
 impl Vfs {
     /// Load a tree from the host. Walks once; the result owns its bytes.
     pub fn from_dir(root: &Path) -> io::Result<Vfs> {
-        let mut vfs = Vfs {
-            files: BTreeMap::new(),
-            dirs: BTreeSet::new(),
-            names: BTreeMap::new(),
-        };
-        // The tree root is a real DOS directory even though it has no name.
-        vfs.dirs.insert(String::new());
+        let mut vfs = Vfs::empty();
         vfs.walk(root, "")?;
         Ok(vfs)
+    }
+
+    fn empty() -> Vfs {
+        Vfs {
+            files: BTreeMap::new(),
+            // The tree root is a real DOS directory even though it has no name.
+            dirs: BTreeSet::from([String::new()]),
+            names: BTreeMap::new(),
+            version: 0,
+        }
+    }
+
+    /// Changes whenever the guest changes the disks, so a host knows when there
+    /// is something new to save.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Pack the disks (or only drive `drive`) into one byte string: the magic,
+    /// then per entry, parents first, `kind u8 (0 directory, 1 file)`,
+    /// `path length u32`, UTF-8 path, `size u32`, contents. Little-endian.
+    pub fn to_archive(&self, drive: Option<char>) -> Vec<u8> {
+        let mut out = ARCHIVE_MAGIC.to_vec();
+        let mut keys: Vec<&String> = self.dirs.iter().chain(self.files.keys()).collect();
+        keys.sort();
+        for key in keys {
+            let wanted = drive.is_none_or(|d| key.starts_with(d.to_ascii_uppercase()));
+            if key.is_empty() || !wanted {
+                continue;
+            }
+            let path = self.spelled(key);
+            let file = self.files.get(key);
+            out.push(file.is_some() as u8);
+            out.extend((path.len() as u32).to_le_bytes());
+            out.extend(path.as_bytes());
+            let bytes = file.map_or(&[][..], Vec::as_slice);
+            out.extend((bytes.len() as u32).to_le_bytes());
+            out.extend(bytes);
+        }
+        out
+    }
+
+    /// Unpack [`Vfs::to_archive`]. `None` for anything malformed.
+    pub fn from_archive(archive: &[u8]) -> Option<Vfs> {
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            *rest = tail;
+            Some(head)
+        }
+        fn sized<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let n = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
+            take(rest, n as usize)
+        }
+        let mut rest = archive.strip_prefix(ARCHIVE_MAGIC)?;
+        let mut vfs = Vfs::empty();
+        while !rest.is_empty() {
+            let is_file = take(&mut rest, 1)?[0] != 0;
+            let path = std::str::from_utf8(sized(&mut rest)?).ok()?;
+            let bytes = sized(&mut rest)?;
+            let key = normalise(path)?;
+            let parent = split_parent(&key).map_or("", |(parent, _)| parent);
+            if !vfs.dirs.contains(parent) {
+                return None;
+            }
+            vfs.names.insert(key.clone(), last_component(path).to_string());
+            if is_file {
+                vfs.files.insert(key, bytes.to_vec());
+            } else {
+                vfs.dirs.insert(key);
+            }
+        }
+        Some(vfs)
+    }
+
+    /// Replace every drive that `other` has with its version of it.
+    pub fn adopt(&mut self, other: Vfs) {
+        let drive = |key: &str| key.split('\\').next().unwrap_or("").to_string();
+        let keep = |key: &str| key.is_empty() || !other.dirs.contains(&drive(key));
+        self.files.retain(|key, _| keep(key));
+        self.names.retain(|key, _| keep(key));
+        self.dirs.retain(|key| keep(key));
+        self.files.extend(other.files);
+        self.names.extend(other.names);
+        self.dirs.extend(other.dirs);
+        self.version += 1;
+    }
+
+    /// A normalised path in the spelling its components were created with.
+    fn spelled(&self, key: &str) -> String {
+        let ends = key.match_indices('\\').map(|(i, _)| i).chain([key.len()]);
+        let name = |end: usize| {
+            let part = &key[..end];
+            self.names.get(part).map_or(last_component(part), String::as_str)
+        };
+        ends.map(name).collect::<Vec<_>>().join("\\")
     }
 
     fn walk(&mut self, abs: &Path, rel: &str) -> io::Result<()> {
@@ -253,6 +347,7 @@ impl Vfs {
         }
         match split_parent(&key) {
             Some((parent, _)) if self.dirs.contains(parent) => {
+                self.version += 1;
                 self.names.insert(key.clone(), last_component(dos_path).to_string());
                 self.dirs.insert(key)
             }
@@ -281,6 +376,7 @@ impl Vfs {
 
     /// Borrow a file's contents for writing.
     pub fn file_mut(&mut self, dos_path: &str) -> Option<&mut Vec<u8>> {
+        self.version += 1;
         self.files.get_mut(&normalise(dos_path)?)
     }
 
@@ -298,6 +394,7 @@ impl Vfs {
                 if !self.files.contains_key(&key) {
                     self.names.insert(key.clone(), last_component(dos_path).to_string());
                 }
+                self.version += 1;
                 self.files.insert(key, Vec::new());
                 true
             }
@@ -312,6 +409,7 @@ impl Vfs {
         };
         let removed = self.files.remove(&key).is_some();
         if removed {
+            self.version += 1;
             self.names.remove(&key);
         }
         removed
@@ -327,6 +425,7 @@ impl Vfs {
         if !key.contains('\\') || occupied || !self.dirs.remove(&key) {
             return false;
         }
+        self.version += 1;
         self.names.remove(&key);
         true
     }
@@ -357,7 +456,8 @@ impl Vfs {
         self.files = std::mem::take(&mut self.files).into_iter().map(|(k, v)| (rekey(k), v)).collect();
         self.dirs = std::mem::take(&mut self.dirs).into_iter().map(rekey).collect();
         self.names = std::mem::take(&mut self.names).into_iter().map(|(k, v)| (rekey(k), v)).collect();
-        self.names.insert(new.clone(), last_component(to).to_string());
+        self.names.insert(new, last_component(to).to_string());
+        self.version += 1;
         true
     }
 

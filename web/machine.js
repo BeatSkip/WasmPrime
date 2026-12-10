@@ -1,6 +1,6 @@
 // Shared machine flow for the HP Prime demo.
 //
-// No DOM and no Node-only APIs live here: index.html and verify.mjs both drive
+// No DOM and no Node-only APIs live here: the pages and the node checks drive
 // the emulator through this module, so the headless check exercises the same
 // boot/run/framebuffer/scan path the page does.
 //
@@ -13,7 +13,10 @@
 //   prime_set_lenient(on)              skip undecodable Thumb-2 words
 //   prime_fb_blit(addr, fmt, stride, w, h) -> RGBA in wasm memory
 //   prime_fb_version()                 bumps only when pixels changed
-//   prime_key_down/up(code)            8x8 matrix, captured not delivered
+//   prime_key_down/up(code)            8x8 matrix of the lab page, not delivered
+//   prime_send_key / prime_send_touch  real input, see calculator-runtime.js
+//   prime_disk_*                       the calculator's drives
+//   prime_set_steps_per_tick(n)        emulated CPU speed, before the first run
 //   prime_scan_snapshot/changed/candidates  RAM-change probe
 
 import { decodeInstruction } from './disasm.js';
@@ -78,16 +81,41 @@ export class PrimeMachine {
     return this._heap;
   }
 
+  /** Call `fn(ptr, len)` with a temporary copy of `bytes` in wasm memory. */
+  staged(bytes, fn) {
+    const ptr = this.ex.prime_alloc(bytes.length);
+    if (!ptr) throw new Error('prime_alloc returned null (out of wasm memory?)');
+    this.heap().set(bytes, ptr);
+    const rc = fn(ptr, bytes.length);
+    this.ex.prime_dealloc(ptr, bytes.length);
+    return rc;
+  }
+
+  // ------------------------------------------------------------ disks
+
+  /** Attach the disk archive made by `prime-run --pack-disk`. */
+  attachDisk(archive) {
+    if (this.staged(archive, this.ex.prime_disk_attach) !== 0) throw new Error('not a disk archive');
+  }
+
+  /** Put back a drive saved by `saveDisk`; false when the archive is damaged. */
+  restoreDisk(archive) {
+    return archive.length > 0 && this.staged(archive, this.ex.prime_disk_restore) === 0;
+  }
+
+  /** The user's drive (C:) as an archive. */
+  saveDisk() {
+    const len = this.ex.prime_disk_save();
+    const ptr = this.ex.prime_disk_ptr();
+    return this.heap().slice(ptr, ptr + len);
+  }
+
   /**
    * Copy firmware bytes into wasm memory and boot.
    * Accepts the PrimeShim ELF and the update image.
    */
   loadImage(bytes, name = 'firmware') {
-    const ptr = this.ex.prime_alloc(bytes.length);
-    if (!ptr) throw new Error('prime_alloc returned null (out of wasm memory?)');
-    this.heap().set(bytes, ptr);
-    const rc = this.ex.prime_load(ptr, bytes.length);
-    this.ex.prime_dealloc(ptr, bytes.length);
+    const rc = this.staged(bytes, this.ex.prime_load);
     if (rc !== 0) throw new Error(`prime_load rejected ${name} (rc=${rc})`);
     this.image = bytes;
     this.imageName = name;
