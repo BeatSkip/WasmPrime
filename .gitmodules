@@ -1,0 +1,6 @@
+[submodule "refs/primeshim"]
+	path = refs/primeshim
+	url = https://github.com/Natsuki-Min/PrimeShim
+[submodule "refs/primeu2"]
+	path = refs/primeu2
+	url = https://github.com/telecomadm1145/PrimeU2
