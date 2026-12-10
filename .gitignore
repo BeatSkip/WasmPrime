@@ -8,7 +8,7 @@ target/
 web/prime_wasm.wasm
 
 # reference checkouts (cloned by refs/README.md, pinned by commit)
-refs/
+#refs/
 
 # vendor binaries: installers and app packages (see firmware/SHA256SUMS)
 firmware/dist/
