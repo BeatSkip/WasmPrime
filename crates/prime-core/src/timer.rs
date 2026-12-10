@@ -247,6 +247,43 @@ impl TimerBlock {
         }
     }
 
+    /// How many of `max` steps can pass before the one that makes a tick.
+    pub fn room(&self, max: u64) -> u64 {
+        if !self.started {
+            return max;
+        }
+        max.min(self.steps_per_tick.saturating_sub(self.step_acc + 1) as u64)
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// Let `n` steps pass at once, at most [`Self::room`] of them. `started` is
+    /// whether the timer was running during them.
+    pub fn pass(&mut self, n: u64, started: bool) {
+        if started {
+            self.step_acc += n as u32;
+        }
+    }
+
+    /// Let up to `max` steps pass at once, stopping short of the one that
+    /// completes the counter's cycle. Returns how many; the same as calling
+    /// [`Self::on_step`] that often.
+    pub fn skip(&mut self, max: u64) -> u64 {
+        let ratio = self.steps_per_tick as u64;
+        let steps = self.step_acc as u64;
+        if !self.started || steps >= ratio {
+            return if self.started { 0 } else { max };
+        }
+        let n = max.min(ratio * (self.counter as u64 + 1) - steps - 1);
+        let ticks = (steps + n) / ratio;
+        self.step_acc = ((steps + n) % ratio) as u32;
+        self.counter -= ticks as u32;
+        self.ticks += ticks;
+        n
+    }
+
     /// Ticks elapsed since construction (each tick = `steps_per_tick`
     /// executed instructions while the timer runs).
     pub fn ticks(&self) -> u64 {

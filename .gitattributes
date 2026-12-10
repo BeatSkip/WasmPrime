@@ -9,6 +9,7 @@
 *.html  text
 *.json  text
 *.sh    text eol=lf
+*.cmd   text eol=crlf
 *.primeskin text
 
 *.elf   binary

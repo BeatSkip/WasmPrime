@@ -1,12 +1,36 @@
-# HP Prime G2 — web demo
+# HP Prime in the browser
 
-The real firmware, the real ARM interpreter, in a browser. Nothing here fakes
-calculator output: the LCD canvas shows the OS's own framebuffer — the pane
-`GetActiveLCD` hands the firmware, blitted through the additive `BGRA8888`
-format with no guessed address in the chain — with the probe and RAM scan
-still available for diagnosis.
+The real firmware on the real ARM interpreter. Nothing here fakes calculator output:
+the screen is the firmware's own framebuffer.
 
-- `index.html` — the page: official Virtual Calculator skin, LCD canvas, CPU /
+## The calculator (`index.html`)
+
+Start it with `run.cmd` in the repository root, or `tools/build-web.sh` and
+`node tools/serve.mjs --open`.
+
+- **Input**: click or touch the keys and the screen, or type. Digits, operators,
+  arrows, Enter, Backspace, Esc and Home map to their keys; a letter is sent as ALPHA
+  plus its key, so it comes out as a capital, or in Python as a small letter.
+- **Memory**: drive C: is saved in this browser (IndexedDB) within a second of a
+  change. *Restart* keeps it, *Factory reset* erases it.
+- **Debug** (or `?debug` in the address): clock against real time, emulated MIPS and
+  how that compares with a real Prime, CPU load, what this computer can do, frame rate,
+  screen updates, emulation time per frame. The CPU speed can be set there;
+  *Automatic* follows what this computer can do.
+
+`calculator.js` is the page, `calculator-runtime.js` the pacing, input queue and
+statistics without any DOM, `calculator-check.mjs` the headless check of the latter.
+`Translator` in `machine.js` compiles the ARM code the core translated to wasm;
+`jit-check.mjs` compares it with the reference interpreter on random programs, and
+`bench.mjs` measures speed (`docs/evidence/2026-12-10-translator.md`).
+`disk.bin` is `workspace/` packed by `prime-run --pack-disk`, without the saved settings.
+
+## The bring-up page (`lab.html`)
+
+The rest of this document is about this older page. It boots without a disk at 1 MIPS
+and sends no input to the firmware; it is for inspecting the machine.
+
+- `lab.html` — the page: official Virtual Calculator skin, LCD canvas, CPU /
   Wall / MMIO / memory panels, key matrix, framebuffer probe, RAM scan.
 - `app.js` — DOM wiring only (skin hitboxes, 60 fps loop, panels).
 - `machine.js` — the whole emulator flow, no DOM, no Node APIs. `verify.mjs`
@@ -32,13 +56,9 @@ still available for diagnosis.
 ```sh
 # from the repo root, so one server exposes both web/ and ../firmware
 ./tools/build-web.sh             # build prime-wasm, copy it here, print the sha256
-python -m http.server 8000
-# open http://127.0.0.1:8000/web/
+node tools/serve.mjs
+# open http://127.0.0.1:8000/web/lab.html
 ```
-
-Python serves `app.js`/`machine.js` as `text/javascript` and `prime_wasm.wasm`
-as `application/wasm`, so ES modules and `WebAssembly.instantiate` work without
-extra headers.
 
 ### Which firmware
 
@@ -121,9 +141,9 @@ Every skin key is bound to the ABI's 8×8 matrix:
 `prime_key_down(code)` / `prime_key_up(code)` with `code = row*8 + col`
 (the skin's own key `code` attribute). The panel shows the eight matrix bytes.
 
-**Captured, not yet delivered.** `prime-core` models no keypad controller, so
-the firmware cannot read these bits yet. The page, the panel and the crate docs
-all say so; nothing pretends a key reaches the OS. `prime_key_matrix_ptr()`,
+**Captured, not delivered.** The firmware takes key events from `GetEvent`, not
+from a matrix, so these bits never reach it. The calculator page uses
+`prime_send_key` instead. `prime_key_matrix_ptr()`,
 `prime_key_matrix_row(r)`, `prime_keys_pressed()` and `prime_key_events()` are
 the read side, ready for the day a keypad register appears in the SoC.
 
@@ -241,7 +261,7 @@ RGBA blits, the "identical frame
 does not bump the version" contract, out-of-range rejection, key matrix
 transitions, the scan snapshot, a scan diff self-test (it pokes RAM directly —
 explicitly labelled, not firmware activity), every `$('id')` in `app.js` existing
-in `index.html`, every referenced asset existing, and the `?elf=` / `?img=` /
+in `lab.html`, every referenced asset existing, and the `?elf=` / `?img=` /
 `?fw=` switch.
 
 Measured on 2026-12-06, node v26.12.1, rustc 1.100.0, wasm32-unknown-unknown
@@ -262,6 +282,12 @@ commands and the census is `docs/evidence/2026-12-06-followups-batch.md`):
 | wasm artifact | 228,283 B |
 
 ### Freeze pin
+
+Current tree (2026-12-10): wasm sha256
+`1da31ef9611c31f012fc35c23e38a8ede3fbce9f4951c1a6e7ee03e9e70a1c25` (445,518 B),
+`verify.mjs` 40/40, `page-check.mjs`, `jit-check.mjs` and `calculator-check.mjs` green.
+The table above and the text below describe the previous pin.
+
 
 `web/prime_wasm.wasm` is the build of the current tree (ARM `SWP`/`SWPB`, P3
 `LCD_MAGIC` / `GetActiveLCD` + LCD/GDI surface services, `BGRA8888` blit and
@@ -320,17 +346,24 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_blocks_count/object/kind/first_step/waiter_pc/waits` | blocked-wait report, rebuilt after each run: objects the firmware waited on that nothing ever set (kind 0 event, 1 semaphore, 3 no such row) |
 | `prime_lcd_active_addr/magic_addr/stride/w/h` | active OS `LCD_MAGIC` pane geometry (`window1_bufferstart`, `LCD_MAGIC` VA, stride, width, height) once `GetActiveLCD` runs |
 | `prime_fb_blit` + geometry/version/hash | framebuffer reader (`RGB565 = 0`, `RGBA8888 = 1`, `BGRA8888 = 2`) |
-| `prime_key_*` | 8×8 key matrix (captured, not delivered) |
+| `prime_send_key(code, down)` / `prime_send_touch(x, y, phase)` | real input for the firmware; 0 means its queue is full, send again later |
+| `prime_disk_attach/restore/save/ptr/version` | the calculator's drives as one archive |
+| `prime_set_steps_per_tick(n)` | emulated CPU speed, `n / 80` MIPS, at any time |
+| `prime_run_fast` | as `prime_run`, same result, without the instruction tail |
+| `prime_jit_enable/build/ptr/table_end/install/regions` | translated code; see `Translator` in `machine.js` |
+| `prime_fingerprint` | hash of the whole machine, to compare two ways of running |
+| `prime_clock_ms` | the calculator's clock since power-on |
+| `prime_idle_steps` | instructions skipped because every thread was waiting |
+| `prime_key_*` | 8×8 key matrix of the bring-up page (not delivered) |
 | `prime_scan_*` | RAM-change scan |
 
 The full contract lives in `crates/prime-wasm/src/lib.rs`.
 
-## Known limits (unchanged by this page)
+## Known limits of the bring-up page
 
 - The firmware runs past `GetActiveLCD`, allocates its virtual panes, and paints
-  its native 320×240 Home screen into `window1_bufferstart` (`0x335c230c`), which
-  the page auto-binds as `BGRA8888`. Input (`GetEvent`) and multi-threaded
-  preemption remain upcoming milestones (P4/P5).
+  into `window1_bufferstart` (`0x335c230c`), which the page auto-binds as
+  `BGRA8888`. Without a disk it has no fonts, so the first-run screen has no text.
 - No interrupt controller or keypad controller model; the timer is the one
   live peripheral, its callback delivered as an ordinary call (spec §8.4).
   The page labels the remaining gaps instead of papering over them.

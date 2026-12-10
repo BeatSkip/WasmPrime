@@ -88,3 +88,72 @@ fn a_missing_file_is_an_error_and_leaves_no_handle() {
     assert_eq!(create_file(&mut soc, "A:\\NOPE.DAT"), 0);
     assert_eq!(svc::open_file_count(), 0);
 }
+
+#[test]
+fn stdio_streams_write_through_and_keep_their_own_cursor() {
+    use support::write_utf16;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    svc::attach_workspace(Vfs::from_dir(&workspace()).unwrap());
+    let mut soc = boot().unwrap();
+    let path = write_utf16(&mut soc, 4, "C:\\DATA\\T.bin");
+    let open = |soc: &mut prime_core::Soc, mode: &str| {
+        let mode = write_utf16(soc, 6, mode);
+        call(soc, 0x1026f, [path, mode, 0, 0])
+    };
+    assert_eq!(open(&mut soc, "rb+"), 0, "not there yet");
+    let w = open(&mut soc, "wb+");
+    let r = open(&mut soc, "rb");
+    assert!(w != 0 && r != 0 && w != r);
+    let text = write_cstr(&mut soc, 7, "hello");
+    assert_eq!(call(&mut soc, 0x100d7, [text, 1, 5, w]), 5); // fwrite
+    assert_eq!(call(&mut soc, 0x100d7, [text, 1, 5, r]), 0, "opened for reading only");
+    let buf = scratch(&soc, 8);
+    assert_eq!(call(&mut soc, 0x100d4, [buf, 1, 64, r]), 5); // fread stops at EOF
+    assert_eq!(support::read_cstr(&soc, buf, 5), "hello");
+    assert_eq!(call(&mut soc, 0x100cf, [w, -2i32 as u32, 2, 0]), 0); // fseek from the end
+    assert_eq!(call(&mut soc, 0x100d0, [w, 0, 0, 0]), 3); // ftell
+    assert_eq!(call(&mut soc, 0x100ca, [w, 0, 0, 0]), 0); // fclose
+    assert_eq!(call(&mut soc, 0x100ca, [w, 0, 0, 0]), u32::MAX, "already closed");
+    assert_eq!(file_size(&mut soc, r), 5);
+}
+
+#[test]
+fn a_sub_file_is_a_window_the_guest_can_move() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    svc::attach_workspace(Vfs::from_dir(&workspace()).unwrap());
+    let mut soc = boot().unwrap();
+    let dat = create_file(&mut soc, "A:\\dummy.DAT");
+    let whole = Vfs::from_dir(&workspace()).unwrap().resolve("A:\\dummy.DAT").unwrap();
+    let sub = call(&mut soc, 0x100f3, [dat, 0x400, 0x100, 0]);
+    assert_eq!(call(&mut soc, 0x100f2, [sub, 0, 0, 0]), 0x100);
+    assert_eq!(close_file(&mut soc, dat), 1, "the sub-file outlives its parent");
+    // What the firmware does to skip the container's header (0x30615a0c).
+    soc.cpu.bus.write32(sub + 8, 0x400 + 0x1c);
+    soc.cpu.bus.write32(sub + 12, 0x100 - 0x1c);
+    assert_eq!(read_first_16(&mut soc, sub), whole[0x41c..0x42c]);
+    assert_eq!(call(&mut soc, 0x100f1, [sub, 0x100, 0, 0]), u32::MAX, "past the window");
+    assert_eq!(call(&mut soc, 0x100f1, [sub, -4i32 as u32, 2, 0]), 0);
+    assert_eq!(read_first_16(&mut soc, sub), whole[0x4fc..0x500]);
+}
+
+#[test]
+fn profile_strings_round_trip_through_an_ini_file() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    svc::attach_workspace(Vfs::from_dir(&workspace()).unwrap());
+    let mut soc = boot().unwrap();
+    let file = write_cstr(&mut soc, 1, "C:\\SYSTEM\\MYSET.INI");
+    let section = write_cstr(&mut soc, 2, "ENV");
+    let key = write_cstr(&mut soc, 3, "PBITS");
+    let out = scratch(&soc, 5);
+    let sp = scratch(&soc, 15);
+    let get = |soc: &mut prime_core::Soc| {
+        soc.cpu.bus.write32(sp + 8, 32); // the gate pushed two words
+        soc.cpu.bus.write32(sp + 12, file);
+        let n = call(soc, 0x10111, [section, key, 0, out]) as usize;
+        support::read_cstr(soc, out, n)
+    };
+    assert_eq!(get(&mut soc), "0", "the committed file says PBITS=0");
+    let value = write_cstr(&mut soc, 4, "42");
+    assert_eq!(call(&mut soc, 0x10112, [section, key, value, file]), 1);
+    assert_eq!(get(&mut soc), "42");
+}

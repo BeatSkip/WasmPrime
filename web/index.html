@@ -3,227 +3,107 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>HP Prime G2 — real firmware in WebAssembly</title>
+<title>HP Prime</title>
+<meta name="author" content="BeatSkip" />
+<meta name="description" content="The HP Prime graphing calculator in the browser: its real firmware on an emulated ARM processor." />
+<link rel="icon" href="data:," />
 <style>
-  :root {
-    --bg: #0a0d12; --panel: #141a22; --line: #22303d; --fg: #d7e2ee;
-    --dim: #7c8fa3; --acc: #4cc2ff; --warn: #ffb454; --bad: #ff6b6b; --ok: #63d297;
-  }
+  :root { --bg: #20242a; --panel: #2a2f37; --line: #414954; --fg: #e6e9ed; --dim: #a3adb9; --bad: #ff9d93; }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-         background: var(--bg); color: var(--fg); }
-  header { display: flex; align-items: baseline; gap: 12px; padding: 12px 18px; flex-wrap: wrap;
-           border-bottom: 1px solid var(--line); }
-  header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .01em; }
-  header .sub { color: var(--dim); font-size: 11.5px; }
-  main { display: grid; grid-template-columns: minmax(300px, 420px) 1fr; gap: 16px;
-         padding: 16px 18px 48px; align-items: start; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
-  .panel h2 { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: var(--dim);
-              margin: 0 0 10px; font-weight: 600; }
-  .panel h2 + .hint { margin-top: -6px; }
-  .hint { color: var(--dim); font-size: 11px; margin: 0 0 10px; }
-  button { font: inherit; background: #1d2734; color: var(--fg); border: 1px solid var(--line);
-           border-radius: 6px; padding: 5px 11px; cursor: pointer; }
-  button:hover:not(:disabled) { border-color: var(--acc); color: #fff; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.primary { background: #14384d; border-color: #1f6f95; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 9px; }
-  label { color: var(--dim); }
-  input[type=range] { width: 116px; }
-  input.txt, select { font: inherit; background: #0d131a; color: var(--fg); border: 1px solid var(--line);
-              border-radius: 6px; padding: 4px 7px; }
-  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0; }
-  dt { color: var(--dim); }
-  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-  th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); }
-  th { color: var(--dim); font-weight: 500; }
-  .hex { white-space: pre; font-size: 11.5px; overflow-x: auto; }
-  .status { padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line);
-            background: #101720; margin-bottom: 10px; font-size: 11.5px; }
-  .status.ok { border-color: #2c5c45; color: var(--ok); }
-  .status.warn { border-color: #6b5426; color: var(--warn); }
-  .status.bad { border-color: #6b2b2b; color: var(--bad); }
-  .scroll { max-height: 200px; overflow: auto; }
-  .muted { color: var(--dim); }
-  .badge { display: inline-block; border: 1px solid var(--line); border-radius: 5px;
-           padding: 1px 6px; font-size: 10.5px; color: var(--dim); }
-  .badge.raw { border-color: #6b5426; color: var(--warn); }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100dvh; background: var(--bg); color: var(--fg);
+         font: 14px/1.45 system-ui, sans-serif; }
+  main { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start;
+         gap: 24px; padding: 16px; }
+  .device { display: flex; flex-direction: column; align-items: center; gap: 12px; }
 
-  /* ---- calculator, geometry from the official Prime skin (381x797 body, LCD at 28,58, 320x240) ---- */
-  .calc-wrap { display: flex; justify-content: center; padding: 4px 0 10px; }
-  #calc { position: relative; width: 100%; max-width: 381px; aspect-ratio: 381 / 797;
-          user-select: none; filter: drop-shadow(0 12px 24px rgba(0,0,0,.55)); }
-  #body { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: auto; }
-  #lcd { position: absolute; left: 7.349%; top: 7.277%; width: 83.99%; height: 30.11%;
-         background: #0b1418; border-radius: 2%/3%; box-shadow: inset 0 0 0 1px #0a2b33; }
-  #lcd canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; border-radius: inherit; }
-  .key { position: absolute; border-radius: 8%/6%; cursor: pointer;
-         background: rgba(120, 200, 255, 0); transition: background .06s linear; }
-  .key:hover { background: rgba(120, 200, 255, .10); }
-  .key.pressed { background: rgba(120, 200, 255, .26); }
-  .keyshint { text-align: center; color: var(--dim); font-size: 11px; margin-top: 6px; }
-  .lcd-legend { display: flex; gap: 10px; align-items: center; margin-top: 8px; font-size: 11px; color: var(--dim); flex-wrap: wrap; }
-  .lcd-legend input[type=text] { width: 96px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  /* Geometry of the official skin: 381x797 body, 320x240 screen at 28,58. */
+  #calc { position: relative; height: max(520px, min(797px, 100dvh - 116px)); aspect-ratio: 381 / 797;
+          user-select: none; -webkit-user-select: none; touch-action: none; }
+  #calc img { width: 100%; height: 100%; display: block; pointer-events: none; }
+  #lcd { position: absolute; left: 7.349%; top: 7.277%; width: 83.99%; height: 30.113%; background: #000; }
+  #screen { width: 100%; height: 100%; display: block; touch-action: none; }
+  #message { position: absolute; inset: 0; display: grid; place-content: center; padding: 16px;
+             text-align: center; background: #000c; overflow-wrap: anywhere; }
+  #message.bad { color: var(--bad); }
+  .key { position: absolute; padding: 0; border: 0; border-radius: 6px; background: none; cursor: pointer;
+         touch-action: none; }
+  .key:hover { background: #fff1; }
+  .key.down { background: #fff4; }
+
+  .bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  .bar button, select { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line);
+                        border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  .bar button:hover { border-color: var(--dim); }
+  .bar button[aria-expanded=true] { background: var(--line); }
+  footer { color: var(--dim); font-size: 13px; text-align: center; }
+  footer a { color: var(--fg); }
+  :focus-visible { outline: 2px solid #8fc1ff; outline-offset: 1px; }
+
+  #debug { width: min(360px, 100%); background: var(--panel); border: 1px solid var(--line);
+           border-radius: 8px; padding: 16px; }
+  #debug h2 { font-size: 15px; margin: 0 0 8px; }
+  #debug dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0 0 12px; }
+  #debug dt { color: var(--dim); }
+  #debug dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  #debug p { margin: 12px 0 0; color: var(--dim); font-size: 13px; }
+  #debug a { color: inherit; }
+  #debug label { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 </style>
 </head>
 <body>
-<header>
-  <h1>HP Prime G2</h1>
-  <span class="sub">real firmware · ARM interpreter in Rust → WebAssembly · <span id="wasmSize">—</span></span>
-  <span class="sub">firmware: <span id="firmwareName">—</span> (<span id="firmwareSize">—</span>)</span>
-</header>
-
 <main>
-  <section class="panel">
-    <div class="calc-wrap">
-      <div id="calc">
-        <img id="body" alt="HP Prime" src="./assets/prime_med.png" />
-        <div id="lcd"><canvas id="screen" width="320" height="240"></canvas></div>
+  <div class="device">
+    <div id="calc">
+      <img alt="" src="./assets/prime_med.png" draggable="false" />
+      <div id="lcd">
+        <canvas id="screen" width="320" height="240" aria-label="Calculator screen"></canvas>
+        <div id="message" role="status">Loading…</div>
       </div>
     </div>
+    <div class="bar">
+      <button id="restart" type="button">Restart</button>
+      <button id="reset" type="button">Factory reset</button>
+      <button id="debugToggle" type="button" aria-expanded="false" aria-controls="debug">Debug</button>
+    </div>
+    <footer>Made by <a href="https://github.com/BeatSkip" rel="author">BeatSkip</a> ·
+      <a href="https://github.com/BeatSkip/WasmPrime">Source on GitHub</a> · Not affiliated with HP</footer>
+  </div>
 
-    <div class="lcd-legend">
-      <label><input id="fbOn" type="checkbox" /> framebuffer</label>
-      <select id="fbFormat" aria-label="framebuffer format">
-        <option value="rgb565">RGB565</option>
-        <option value="rgba">RGBA8888</option>
-        <option value="bgra">BGRA8888 (OS)</option>
+  <section id="debug" hidden>
+    <h2>Run statistics</h2>
+    <dl>
+      <dt>Clock</dt><dd id="clock">–</dd>
+      <dt>Emulated CPU</dt><dd id="cpu">–</dd>
+      <dt>Compared to a real Prime</dt><dd id="versus">–</dd>
+      <dt>CPU load</dt><dd id="load">–</dd>
+      <dt>This computer can do</dt><dd id="host">–</dd>
+      <dt>Frame rate</dt><dd id="fps">–</dd>
+      <dt>Screen updates</dt><dd id="repaints">–</dd>
+      <dt>Emulation per frame</dt><dd id="frameTime">–</dd>
+      <dt>Running for</dt><dd id="uptime">–</dd>
+      <dt>Instructions</dt><dd id="instructions">–</dd>
+      <dt>Translated code</dt><dd id="translated">–</dd>
+      <dt>Program counter</dt><dd id="pc">–</dd>
+      <dt>Missing services hit</dt><dd id="missing">–</dd>
+    </dl>
+    <label>CPU speed
+      <select id="speed">
+        <option value="auto">Automatic</option>
+        <option value="10">10 MIPS</option>
+        <option value="25">25 MIPS</option>
+        <option value="50">50 MIPS</option>
+        <option value="100">100 MIPS</option>
+        <option value="200">200 MIPS</option>
+        <option value="400">400 MIPS (real Prime)</option>
       </select>
-      <input id="fbAddr" class="txt" type="text" value="0x80002000" size="11" aria-label="framebuffer address" />
-      <button id="fbApply">Apply</button>
-      <button id="fbAuto" title="Point the LCD at the active OS LCD_MAGIC pane">OS LCD</button>
-    </div>
-    <div class="hint" id="fbHint">raw RAM window — unverified until the OS writes it</div>
-    <div class="hint" id="fbStatus">framebuffer off: the LCD shows emulator status, never fake calculator output</div>
-    <div class="keyshint" id="keyshint">keys from the official skin — input is captured, not yet delivered to the OS</div>
-
-    <h2 style="margin-top:14px">Machine</h2>
-    <div id="status" class="status">loading module…</div>
-    <div class="row">
-      <button id="boot" class="primary" disabled>Boot</button>
-      <button id="run" disabled>Run</button>
-      <button id="step" disabled>Step</button>
-      <button id="reset" disabled>Reset</button>
-      <input id="file" type="file" accept=".elf,.img,.bin" hidden />
-    </div>
-    <div class="row">
-      <select id="firmwarePick" aria-label="firmware source">
-        <option value="elf">armfir.elf (PrimeShim 2025-15270)</option>
-        <option value="img">HPPrime_OS.img (update image)</option>
-        <option value="file">Load a file…</option>
-      </select>
-      <button id="pick" disabled>Choose file…</button>
-    </div>
-    <div class="row">
-      <label for="rate">steps/frame</label>
-      <input id="rate" type="range" min="1" max="500000" step="1" value="20000" />
-      <span id="rateLabel" class="muted">20,000</span>
-    </div>
-  </section>
-
-  <section style="display:grid; gap:14px">
-    <div class="panel">
-      <h2>CPU</h2>
-      <dl>
-        <dt>pc</dt><dd id="pc">—</dd>
-        <dt>image</dt><dd id="imageKind">—</dd>
-        <dt>ram base</dt><dd id="ramBase">—</dd>
-        <dt>instructions</dt><dd id="instr">0</dd>
-        <dt>throughput</dt><dd id="mips">—</dd>
-        <dt>mmio r/w</dt><dd id="mmio">0 / 0</dd>
-      </dl>
-    </div>
-
-    <div class="panel">
-      <h2>Wall</h2>
-      <div class="hint">
-        The core records every attempted instruction before executing it, so the
-        last record is the one that faulted or branched out of the image — the
-        same record the CLI prints. Mnemonics are decoded locally
-        (<code>disasm.js</code>); the raw word is always shown beside them.
-      </div>
-      <dl>
-        <dt>fault</dt><dd id="wallFault">—</dd>
-        <dt>pc now</dt><dd id="wallPc">—</dd>
-        <dt>instruction</dt><dd id="wallIns">—</dd>
-        <dt>decoded</dt><dd id="wallText">—</dd>
-        <dt>pc source</dt><dd id="wallSource">—</dd>
-        <dt>sp</dt><dd id="wallSp">—</dd>
-        <dt>lr</dt><dd id="wallLr">—</dd>
-        <dt>cpsr</dt><dd id="wallCpsr">—</dd>
-      </dl>
-      <h2 style="margin-top:12px">Registers</h2>
-      <div id="registers" class="hex muted">no instructions executed yet</div>
-      <div id="registerNote" class="hint">sp placement and any register holding the current pc is flagged</div>
-      <h2 style="margin-top:12px">Last instructions (tail)</h2>
-      <div id="tail" class="hex muted">no instructions executed yet</div>
-      <h2 style="margin-top:12px">Skipped Thumb-2 words (lenient)</h2>
-      <div id="skipped" class="hex muted">none</div>
-    </div>
-
-    <div class="panel">
-      <h2>Key matrix — captured, not yet delivered</h2>
-      <div class="hint">
-        8x8 bit matrix inside the ABI (<code>prime_key_down/up(code)</code>, code = row*8+col).
-        No firmware reads it: the SoC has no keypad controller model yet.
-      </div>
-      <div id="keyMatrix" class="hex">row 0: 00000000
-row 1: 00000000
-row 2: 00000000
-row 3: 00000000
-row 4: 00000000
-row 5: 00000000
-row 6: 00000000
-row 7: 00000000</div>
-      <div class="row" style="margin-top:8px">
-        <span id="keyStats" class="muted">0 held · 0 transitions</span>
-        <span id="keyLast" class="muted"></span>
-        <button id="keyClear" disabled>Release all</button>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h2>Scan for the framebuffer</h2>
-      <div class="hint">
-        Snapshots per-64-byte RAM checksums, runs the firmware, then ranks RAM windows by changed
-        bytes. It finds memory that moves — always eyeball the blit before trusting an address.
-      </div>
-      <div class="row">
-        <button id="scnapshot">1. Snapshot RAM</button>
-        <button id="scanRank">2. Rank changed windows</button>
-        <button id="scan" class="primary">Snapshot → run → rank</button>
-        <label for="scanChunks" class="muted">chunks</label>
-        <input id="scanChunks" class="txt" type="text" value="5" size="3" />
-      </div>
-      <div id="scanInfo" class="hint">no snapshot yet</div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>window</th><th>changed bytes</th><th>share</th><th></th></tr></thead>
-          <tbody id="scanTable"><tr><td colspan="4" class="muted">run a scan to rank RAM windows</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h2>Unmapped MMIO touched by the firmware</h2>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>address</th><th>access</th><th>from pc</th></tr></thead>
-          <tbody id="mmioTable"><tr><td colspan="3" class="muted">none yet</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h2>Memory at PC</h2>
-      <div id="hexPc" class="hex muted">boot the firmware to inspect memory</div>
-    </div>
+    </label>
+    <p>Clock is calculator time against real time: 100% is correct, less means this computer
+      cannot keep up. A real Prime G1 is taken as 400 MIPS (400 MHz, one instruction per clock),
+      which is an upper estimate.</p>
+    <p><a href="./lab.html">Low-level bring-up page</a></p>
   </section>
 </main>
-
-<script type="module" src="./app.js"></script>
+<script type="module" src="./calculator.js"></script>
 </body>
 </html>

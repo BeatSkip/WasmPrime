@@ -1,7 +1,10 @@
 # Design — HP Prime G2 parity in the wasm emulator
 
 Date: 2026-12-06
-Status: awaiting approval
+Status: P0–P5 work in the CLI core and in the page as of 2026-12-10; P6 is open (no
+unimplemented service was reached in the runs made, but the sweep was not systematic).
+Current state: `docs/evidence/2026-12-10-boot-to-home.md`. Section 2 below is the older
+2026-12-06 measurement; its "home UI" was the first-run screen.
 
 Decisions taken with the project owner:
 

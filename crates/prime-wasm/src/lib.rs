@@ -20,6 +20,9 @@
 //!    `prime_ram_base()` returns the RAM base for that image.
 //! 3. `prime_dealloc(ptr, len)` to give the staging buffer back.
 //! 4. `prime_run(max_steps)` -> 0 budget reached, 1 fault, 2 no machine.
+//!    `prime_run_fast` ends in the same state sooner, without the instruction
+//!    tail; with `prime_jit_*` the host can also have hot code translated to
+//!    wasm (`Translator` in `web/machine.js`, `prime_core::jit`).
 //!
 //! # Exports
 //!
@@ -58,16 +61,24 @@
 //! actually changed, so a 60 fps loop can skip the canvas upload on identical
 //! frames. See `web/README.md` for the address-pointing recipe.
 //!
-//! Input (`prime_key_*`): an 8x8 bit matrix captured in the host ABI layer.
-//! No firmware reads it yet — the SoC model has no keypad controller, so the
-//! page and this crate both label it "captured, not yet delivered".
+//! Input (`prime_send_key`, `prime_send_touch`): events for the firmware's own
+//! `GetEvent` queue. The queue is short; a 0 means "full, send it again later".
+//!
+//! Disks (`prime_disk_*`): the calculator's drives as one archive
+//! (`Vfs::to_archive`). They stay attached across `prime_load`, like flash
+//! across a reset.
+//!
+//! Key matrix (`prime_key_*`): an 8x8 bit matrix for the bring-up page, kept in
+//! the host ABI layer. The firmware never reads a matrix, so nothing here
+//! reaches it; use `prime_send_key` for that.
 //!
 //! Framebuffer search (`prime_scan_*`): snapshot per-64-byte-block checksums of
 //! RAM, run the firmware, then rank RAM windows by how many bytes changed.
 //! That is how the real LCD buffer gets located once the OS starts drawing.
 
 use prime_core::soc::StopReason;
-use prime_core::Soc;
+use prime_core::svc::{self, TouchPhase};
+use prime_core::{Soc, Vfs};
 use std::slice;
 
 #[allow(static_mut_refs)]
@@ -133,6 +144,11 @@ struct State {
     /// after each `prime_run` (the same build-once, index-by-row pattern;
     /// the census they sit beside rebuilds lazily — see [`State::hle`]).
     blocks: Vec<prime_core::svc::WaitStat>,
+    /// The archive [`prime_disk_save`] made last.
+    disk: Vec<u8>,
+    /// The module [`prime_jit_build`] made last, and the table it needs.
+    jit: Vec<u8>,
+    jit_table_end: u32,
 }
 
 impl State {
@@ -156,6 +172,9 @@ impl State {
             hle: Vec::new(),
             hle_stale: false,
             blocks: Vec::new(),
+            disk: Vec::new(),
+            jit: Vec::new(),
+            jit_table_end: 0,
         }
     }
 }
@@ -276,11 +295,8 @@ pub extern "C" fn prime_load(ptr: *const u8, len: usize) -> i32 {
             st.hle_stale = false;
             st.blocks.clear();
             st.keys = [0u8; 8];
-            // The wasm boot runs at the core's default tick ratio (80 steps
-            // per tick): the page exposes no ratio knob (YAGNI, spec §8.4),
-            // and applying the default explicitly keeps a future
-            // `TimerBlock::new()` change from silently re-clocking the page's
-            // timer.
+            // Boot at the core's default tick ratio; the calculator page picks
+            // a faster one with `prime_set_steps_per_tick` before running.
             soc.cpu
                 .bus
                 .timer
@@ -326,6 +342,107 @@ pub extern "C" fn prime_ram_base() -> u32 {
     }
 }
 
+// ---------------------------------------------------------------- disks
+
+/// Copy of the `len` bytes staged at `ptr`, unpacked as a disk archive.
+fn staged_disk(ptr: *const u8, len: usize) -> Option<Vfs> {
+    if ptr.is_null() {
+        return None;
+    }
+    Vfs::from_archive(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Attach the disks in the archive at `ptr`. Returns 0, or 1 if it is malformed.
+#[no_mangle]
+pub extern "C" fn prime_disk_attach(ptr: *const u8, len: usize) -> u32 {
+    match staged_disk(ptr, len) {
+        Some(vfs) => {
+            svc::attach_workspace(vfs);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// Replace the drives contained in the archive at `ptr` and keep the others.
+/// Returns 0, or 1 if it is malformed or no disk is attached.
+#[no_mangle]
+pub extern "C" fn prime_disk_restore(ptr: *const u8, len: usize) -> u32 {
+    let restored = staged_disk(ptr, len).and_then(|saved| svc::with_workspace(|vfs| vfs.adopt(saved)));
+    restored.is_none() as u32
+}
+
+/// Changes whenever the firmware changed a disk.
+#[no_mangle]
+pub extern "C" fn prime_disk_version() -> u64 {
+    svc::with_workspace(|vfs| vfs.version()).unwrap_or(0)
+}
+
+/// Pack the user's drive (`C:`) and return the archive's length; the bytes are
+/// at [`prime_disk_ptr`] until the next call.
+#[no_mangle]
+pub extern "C" fn prime_disk_save() -> usize {
+    let st = state();
+    st.disk = svc::with_workspace(|vfs| vfs.to_archive(Some('C'))).unwrap_or_default();
+    st.disk.len()
+}
+
+#[no_mangle]
+pub extern "C" fn prime_disk_ptr() -> *const u8 {
+    state().disk.as_ptr()
+}
+
+// ---------------------------------------------------------------- time
+
+/// Set how many instructions make one 80 µs timer tick, i.e. the speed of the
+/// emulated CPU: `steps / 80` MIPS. Works at any time; the calculator's clock
+/// continues from where it is. 0 = done, 1 = refused.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_set_steps_per_tick(steps: u32) -> u32 {
+    match unsafe { SOC.as_mut() } {
+        Some(soc) if steps > 0 => {
+            soc.set_speed(steps);
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// The calculator's own time since boot, in ms.
+#[no_mangle]
+pub extern "C" fn prime_clock_ms() -> u64 {
+    machine().map_or(0, |soc| svc::clock_ms(&soc.cpu))
+}
+
+/// How many of [`prime_instructions`] were skipped because every firmware
+/// thread was waiting.
+#[no_mangle]
+pub extern "C" fn prime_idle_steps() -> u64 {
+    machine().map_or(0, |soc| soc.sched.idle_steps)
+}
+
+// ---------------------------------------------------------------- input
+
+/// Send a key press (`down` != 0) or release, by firmware keycode. Returns 1,
+/// or 0 when the firmware's event queue is full.
+#[no_mangle]
+pub extern "C" fn prime_send_key(code: u32, down: u32) -> u32 {
+    svc::queue_key_event(code as u16, down != 0) as u32
+}
+
+/// Send one finger's touch at LCD pixel `x`,`y`: `phase` 0 begin, 1 move,
+/// 2 end. Returns 1, or 0 when the queue is full.
+#[no_mangle]
+pub extern "C" fn prime_send_touch(x: u32, y: u32, phase: u32) -> u32 {
+    let phase = match phase {
+        0 => TouchPhase::Begin,
+        1 => TouchPhase::Move,
+        _ => TouchPhase::End,
+    };
+    svc::queue_touch_events(&[(0, x as u16, y as u16, phase)]) as u32
+}
+
 // ---------------------------------------------------------------- execution
 
 /// Run up to `max_steps` instructions. 0 = budget, 1 = fault, 2 = no machine.
@@ -351,6 +468,90 @@ pub extern "C" fn prime_run(max_steps: u32) -> i32 {
         st.blocks = prime_core::svc::wait_blocks();
     }
     result
+}
+
+/// [`prime_run`] without the diagnostics of the bring-up page (instruction tail,
+/// stack log, blocked waits), several times faster. Same results and codes.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_run_fast(max_steps: u32) -> i32 {
+    match unsafe { SOC.as_mut() } {
+        Some(soc) => {
+            state().hle_stale = true;
+            !soc.run_fast(max_steps as u64) as i32
+        }
+        None => 2,
+    }
+}
+
+/// Hash of everything the firmware can observe, for comparing runs.
+#[no_mangle]
+pub extern "C" fn prime_fingerprint() -> u64 {
+    machine().map_or(0, |soc| soc.fingerprint())
+}
+
+// ---------------------------------------------------------------- translation
+//
+// `prime_run_fast` gets faster when the host compiles the modules offered here:
+//
+//   prime_jit_enable(table.length)            once after `prime_load`
+//   while ((len = prime_jit_build()) > 0)     now and then
+//     table.grow(prime_jit_table_end() - table.length), if it is too short
+//     instantiate the `len` bytes at prime_jit_ptr() with { e: { m: memory, t: table } }
+//     prime_jit_install()
+//
+// `table` is the exported `__indirect_function_table`.
+
+/// Start translating; `table` is the first table index the host sets aside.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_enable(table: u32) {
+    if let Some(soc) = unsafe { SOC.as_mut() } {
+        soc.enable_jit(table);
+    }
+}
+
+/// Make the next module. Returns its length, or 0 when there is nothing to do or
+/// the previous one is not installed yet.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_build() -> usize {
+    let Some(soc) = (unsafe { SOC.as_mut() }) else { return 0 };
+    let Some(mut jit) = soc.cpu.jit.take() else { return 0 };
+    let module = jit.build(&soc.cpu);
+    soc.cpu.jit = Some(jit);
+    let Some(module) = module else { return 0 };
+    let st = state();
+    st.jit_table_end = module.first + module.count;
+    st.jit = module.bytes;
+    st.jit.len()
+}
+
+/// The module made by [`prime_jit_build`].
+#[no_mangle]
+pub extern "C" fn prime_jit_ptr() -> *const u8 {
+    state().jit.as_ptr()
+}
+
+/// The table length that module needs.
+#[no_mangle]
+pub extern "C" fn prime_jit_table_end() -> u32 {
+    state().jit_table_end
+}
+
+/// That module is instantiated; start using it.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_jit_install() {
+    if let Some(jit) = unsafe { SOC.as_mut() }.and_then(|soc| soc.cpu.jit.as_mut()) {
+        jit.install();
+    }
+}
+
+/// Number of regions translated since [`prime_jit_enable`].
+#[no_mangle]
+pub extern "C" fn prime_jit_regions() -> u32 {
+    machine().and_then(|soc| soc.cpu.jit.as_ref()).map_or(0, |jit| jit.regions())
 }
 
 /// Mirror of the CLI `--lenient` flag: skip an undecoded Thumb-2 word instead
@@ -877,42 +1078,42 @@ pub extern "C" fn prime_fb_blit(addr: u32, format: u32, stride: u32, w: u32, h: 
         return 1;
     }
     let src = &ram[off..off + need];
-    let hash = fnv1a(src);
-
+    let hash = window_hash(src, format, stride as u32);
     let st = state();
-    st.fb.resize(w as usize * h as usize * 4, 0);
-    let mut out = 0usize;
-    for row in 0..h as usize {
-        let line = row * stride;
-        for col in 0..w as usize {
-            let i = line + col * bpp;
-            let (r, g, b) = match format {
-                FB_RGB565 => {
-                    let px = u16::from_le_bytes([src[i], src[i + 1]]);
-                    let r = ((px >> 11) & 0x1f) as u32 * 255 / 31;
-                    let g = ((px >> 5) & 0x3f) as u32 * 255 / 63;
-                    let b = (px & 0x1f) as u32 * 255 / 31;
-                    (r as u8, g as u8, b as u8)
-                }
-                FB_BGRA8888 => (src[i + 2], src[i + 1], src[i]),
-                _ => (src[i], src[i + 1], src[i + 2]),
-            };
-            st.fb[out] = r;
-            st.fb[out + 1] = g;
-            st.fb[out + 2] = b;
-            st.fb[out + 3] = 255;
-            out += 4;
+    if st.fb_hash == hash && (st.fb_w, st.fb_h, st.fb_addr) == (w, h, addr) {
+        return 0;
+    }
+    st.fb_version = st.fb_version.wrapping_add(1);
+    (st.fb_w, st.fb_h, st.fb_addr, st.fb_hash) = (w, h, addr, hash);
+    st.fb.clear();
+    for line in src.chunks(stride) {
+        let line = &line[..min_stride];
+        match format {
+            FB_RGB565 => st.fb.extend(line.chunks_exact(2).flat_map(|px| {
+                let px = u16::from_le_bytes([px[0], px[1]]) as u32;
+                let scale = |value: u32, max: u32| (value * 255 / max) as u8;
+                [scale(px >> 11, 31), scale(px >> 5 & 0x3f, 63), scale(px & 0x1f, 31), 255]
+            })),
+            FB_BGRA8888 => {
+                st.fb.extend(line.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0], 255]))
+            }
+            _ => st.fb.extend(line.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2], 255])),
         }
     }
-    let geometry_changed = st.fb_w != w || st.fb_h != h || st.fb_addr != addr;
-    if geometry_changed || hash != st.fb_hash {
-        st.fb_version = st.fb_version.wrapping_add(1);
-    }
-    st.fb_w = w;
-    st.fb_h = h;
-    st.fb_addr = addr;
-    st.fb_hash = hash;
     0
+}
+
+/// Change detector for a framebuffer window: FNV-1a over its 32-bit words, the
+/// leftover bytes and how they are to be read.
+fn window_hash(src: &[u8], format: u32, stride: u32) -> u32 {
+    let words = src.chunks_exact(4);
+    let rest = words.remainder().iter().map(|byte| *byte as u32);
+    let words = words.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    // The rotation lets high bits reach the low ones, which multiplying alone
+    // does not.
+    words.chain(rest).chain([format, stride]).fold(0x811c_9dc5u32, |hash, word| {
+        (hash ^ word).wrapping_mul(0x0100_0193).rotate_left(13)
+    })
 }
 
 // ---------------------------------------------------------------- key matrix

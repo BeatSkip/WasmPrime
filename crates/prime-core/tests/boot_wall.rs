@@ -10,7 +10,9 @@
 // `DeviceIoControl` and three `CloseHandle` calls retire real answers instead
 // of 0 — shifting the boot's later path by +4 retired SVCs at 4M
 // (1,665 -> 1,669), re-pinned deliberately in that batch's Task 5
-// (docs/evidence/2026-12-06-followups-batch.md). Later tasks
+// (docs/evidence/2026-12-06-followups-batch.md). Boot-to-home moved them again:
+// real threads, files and resources, and the ARMv5TE arithmetic the firmware
+// depends on (docs/evidence/2026-12-10-boot-to-home.md). Later tasks
 // must not move these numbers silently — when they do, they update this file
 // in the same commit.
 
@@ -26,11 +28,11 @@ fn the_four_million_step_baseline_is_what_the_design_measured() {
     let busiest = report.svc_by_id[0];
     assert_eq!(busiest.0, 0x10037,
         "P3 unlocked the OS past the OSWaitForEvent error loop: lmalloc (0x10037) is the busiest bring-up service at 4M steps");
-    assert_eq!((busiest.1, report.svc_total), (721, 1_669),
-        "721 lmalloc calls out of 1,669 retired SVCs at 4M steps (the device table's real answers: +4)");
+    assert_eq!((busiest.1, report.svc_total), (732, 1_894),
+        "732 lmalloc calls out of 1,894 retired SVCs at 4M steps");
     assert_eq!(calls_of(&report, 0x1000e), 0,
         "OSWaitForEvent (0x1000e) is no longer spun on during bring-up");
-    assert_eq!(report.mmio_reads, 49);
+    assert_eq!(report.mmio_reads, 63);
     assert_eq!(report.mmio_writes, 3);
 }
 
@@ -67,8 +69,8 @@ fn the_same_pc_and_service_mix_appear_at_twice_the_budget() {
     assert_eq!(enter, leave, "every critical section entered is left");
     assert_eq!(done, window.callbacks - short.callbacks,
         "the ISR retires exactly one InterruptDone per delivered callback");
-    assert_eq!(long.mmio_reads - short.mmio_reads, 29,
-        "29 mapped timer-block reads in the 2M..4M bring-up window");
+    assert_eq!(long.mmio_reads - short.mmio_reads, 41,
+        "41 mapped timer-block reads in the 2M..4M bring-up window");
     // The unmapped set is empty: the timer block (0x51000000..0x51000044) is
     // mapped, and nothing else in this boot touches unmapped MMIO.
     assert_eq!(short.unmapped.len(), 0, "the timer block is mapped; nothing else is unmapped");

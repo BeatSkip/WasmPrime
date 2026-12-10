@@ -75,19 +75,118 @@ pub struct Vfs {
     files: BTreeMap<String, Vec<u8>>,
     /// Normalised DOS paths of every directory, including `""` for the root.
     dirs: BTreeSet<String>,
+    /// Normalised path → its last component as it was spelled on creation.
+    /// Lookup ignores case, but enumeration must not: the firmware matches its
+    /// own extensions (`.hpapp`, `.hpprgm`) case-sensitively.
+    names: BTreeMap<String, String>,
+    /// Counts changes since loading; see [`Vfs::version`].
+    version: u64,
 }
+
+/// First bytes of a disk archive ([`Vfs::to_archive`]).
+const ARCHIVE_MAGIC: &[u8; 8] = b"PRIMEDSK";
 
 impl Vfs {
     /// Load a tree from the host. Walks once; the result owns its bytes.
     pub fn from_dir(root: &Path) -> io::Result<Vfs> {
-        let mut vfs = Vfs {
-            files: BTreeMap::new(),
-            dirs: BTreeSet::new(),
-        };
-        // The tree root is a real DOS directory even though it has no name.
-        vfs.dirs.insert(String::new());
+        let mut vfs = Vfs::empty();
         vfs.walk(root, "")?;
         Ok(vfs)
+    }
+
+    fn empty() -> Vfs {
+        Vfs {
+            files: BTreeMap::new(),
+            // The tree root is a real DOS directory even though it has no name.
+            dirs: BTreeSet::from([String::new()]),
+            names: BTreeMap::new(),
+            version: 0,
+        }
+    }
+
+    /// Changes whenever the guest changes the disks, so a host knows when there
+    /// is something new to save.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Pack the disks (or only drive `drive`) into one byte string: the magic,
+    /// then per entry, parents first, `kind u8 (0 directory, 1 file)`,
+    /// `path length u32`, UTF-8 path, `size u32`, contents. Little-endian.
+    pub fn to_archive(&self, drive: Option<char>) -> Vec<u8> {
+        let mut out = ARCHIVE_MAGIC.to_vec();
+        let mut keys: Vec<&String> = self.dirs.iter().chain(self.files.keys()).collect();
+        keys.sort();
+        for key in keys {
+            let wanted = drive.is_none_or(|d| key.starts_with(d.to_ascii_uppercase()));
+            if key.is_empty() || !wanted {
+                continue;
+            }
+            let path = self.spelled(key);
+            let file = self.files.get(key);
+            out.push(file.is_some() as u8);
+            out.extend((path.len() as u32).to_le_bytes());
+            out.extend(path.as_bytes());
+            let bytes = file.map_or(&[][..], Vec::as_slice);
+            out.extend((bytes.len() as u32).to_le_bytes());
+            out.extend(bytes);
+        }
+        out
+    }
+
+    /// Unpack [`Vfs::to_archive`]. `None` for anything malformed.
+    pub fn from_archive(archive: &[u8]) -> Option<Vfs> {
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            *rest = tail;
+            Some(head)
+        }
+        fn sized<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let n = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
+            take(rest, n as usize)
+        }
+        let mut rest = archive.strip_prefix(ARCHIVE_MAGIC)?;
+        let mut vfs = Vfs::empty();
+        while !rest.is_empty() {
+            let is_file = take(&mut rest, 1)?[0] != 0;
+            let path = std::str::from_utf8(sized(&mut rest)?).ok()?;
+            let bytes = sized(&mut rest)?;
+            let key = normalise(path)?;
+            let parent = split_parent(&key).map_or("", |(parent, _)| parent);
+            if !vfs.dirs.contains(parent) {
+                return None;
+            }
+            vfs.names.insert(key.clone(), last_component(path).to_string());
+            if is_file {
+                vfs.files.insert(key, bytes.to_vec());
+            } else {
+                vfs.dirs.insert(key);
+            }
+        }
+        Some(vfs)
+    }
+
+    /// Replace every drive that `other` has with its version of it.
+    pub fn adopt(&mut self, other: Vfs) {
+        let drive = |key: &str| key.split('\\').next().unwrap_or("").to_string();
+        let keep = |key: &str| key.is_empty() || !other.dirs.contains(&drive(key));
+        self.files.retain(|key, _| keep(key));
+        self.names.retain(|key, _| keep(key));
+        self.dirs.retain(|key| keep(key));
+        self.files.extend(other.files);
+        self.names.extend(other.names);
+        self.dirs.extend(other.dirs);
+        self.version += 1;
+    }
+
+    /// A normalised path in the spelling its components were created with.
+    fn spelled(&self, key: &str) -> String {
+        let ends = key.match_indices('\\').map(|(i, _)| i).chain([key.len()]);
+        let name = |end: usize| {
+            let part = &key[..end];
+            self.names.get(part).map_or(last_component(part), String::as_str)
+        };
+        ends.map(name).collect::<Vec<_>>().join("\\")
     }
 
     fn walk(&mut self, abs: &Path, rel: &str) -> io::Result<()> {
@@ -129,6 +228,7 @@ impl Vfs {
                     format!("workspace entry {name:?} in {} is not a DOS name", abs.display()),
                 ));
             };
+            self.names.insert(key.clone(), name);
             if kind.is_dir() {
                 self.dirs.insert(key.clone());
                 self.walk(&entry.path(), &key)?;
@@ -181,8 +281,8 @@ impl Vfs {
     /// Enumerate one directory with the entries' full names: `(long name,
     /// entry)` pairs, in the same deterministic order as [`Vfs::list`].
     ///
-    /// The long name is the store's own (upper-case, normalised) component —
-    /// exactly what [`Vfs::resolve`] accepts back — and it is the whole name:
+    /// The long name is the component as it was spelled on disk —
+    /// [`Vfs::resolve`] accepts it back in any case — and it is the whole name:
     /// [`Entry::name`] truncates at [`NAME_BYTES`] bytes, but a find context
     /// has to report the full name (Batch B's review minor 8) or the guest
     /// could never ask for the file it was told about. Sorting is by that
@@ -208,6 +308,7 @@ impl Vfs {
                 true => 0,
                 false => self.files.get(path).map_or(0, |b| b.len() as u32),
             };
+            let name = self.names.get(path).map_or(name, String::as_str);
             out.push((
                 name,
                 Entry {
@@ -221,7 +322,7 @@ impl Vfs {
         // truncate to the same field, and enumeration order must not depend on
         // which map they came from. Within one directory the entries share
         // their parent, so sorting by component equals sorting by path.
-        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        out.sort_by_cached_key(|(name, _)| name.to_ascii_uppercase());
         out.into_iter().map(|(name, entry)| (name.to_string(), entry)).collect()
     }
 
@@ -245,9 +346,119 @@ impl Vfs {
             return false;
         }
         match split_parent(&key) {
-            Some((parent, _)) if self.dirs.contains(parent) => self.dirs.insert(key),
+            Some((parent, _)) if self.dirs.contains(parent) => {
+                self.version += 1;
+                self.names.insert(key.clone(), last_component(dos_path).to_string());
+                self.dirs.insert(key)
+            }
             _ => false,
         }
+    }
+
+    /// Forget the saved settings, so the next boot is a calculator's first: the
+    /// unlock screen, the language choice and the initial configuration. The
+    /// committed tree carries the reference author's settings (Chinese).
+    pub fn forget_settings(&mut self) {
+        for name in ["settings", "calc.hpsettings"] {
+            self.remove(&format!("C:\\DATA\\{name}"));
+        }
+    }
+
+    /// Does a directory exist at this path?
+    pub fn is_dir(&self, dos_path: &str) -> bool {
+        normalise(dos_path).is_some_and(|key| self.dirs.contains(&key))
+    }
+
+    /// Borrow a file's contents.
+    pub fn file(&self, dos_path: &str) -> Option<&Vec<u8>> {
+        self.files.get(&normalise(dos_path)?)
+    }
+
+    /// Borrow a file's contents for writing.
+    pub fn file_mut(&mut self, dos_path: &str) -> Option<&mut Vec<u8>> {
+        self.version += 1;
+        self.files.get_mut(&normalise(dos_path)?)
+    }
+
+    /// Create an empty file, or empty an existing one. Fails when the parent
+    /// directory is missing or the name is a directory.
+    pub fn create(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        if self.dirs.contains(&key) {
+            return false;
+        }
+        match split_parent(&key) {
+            Some((parent, _)) if !parent.is_empty() && self.dirs.contains(parent) => {
+                if !self.files.contains_key(&key) {
+                    self.names.insert(key.clone(), last_component(dos_path).to_string());
+                }
+                self.version += 1;
+                self.files.insert(key, Vec::new());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Delete a file. `false` when there is none (directories included).
+    pub fn remove(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        let removed = self.files.remove(&key).is_some();
+        if removed {
+            self.version += 1;
+            self.names.remove(&key);
+        }
+        removed
+    }
+
+    /// Delete an *empty* directory. A drive root cannot be removed.
+    pub fn rmdir(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        let prefix = format!("{key}\\");
+        let occupied = self.files.keys().chain(&self.dirs).any(|path| path.starts_with(&prefix));
+        if !key.contains('\\') || occupied || !self.dirs.remove(&key) {
+            return false;
+        }
+        self.version += 1;
+        self.names.remove(&key);
+        true
+    }
+
+    /// Rename a file or a whole directory. Fails when the source is missing,
+    /// the target exists under another key, or its parent does not.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        let (Some(old), Some(new)) = (normalise(from), normalise(to)) else {
+            return false;
+        };
+        let exists = |v: &Self, key: &str| v.files.contains_key(key) || v.dirs.contains(key);
+        let parent_ok =
+            split_parent(&new).is_some_and(|(parent, _)| !parent.is_empty() && self.dirs.contains(parent));
+        let into_itself = new.starts_with(&format!("{old}\\"));
+        if !old.contains('\\')
+            || !exists(self, &old)
+            || (new != old && exists(self, &new))
+            || !parent_ok
+            || into_itself
+        {
+            return false;
+        }
+        let moved = |path: &str| -> Option<String> {
+            let rest = path.strip_prefix(old.as_str())?;
+            (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{new}{rest}"))
+        };
+        let rekey = |path: String| moved(&path).unwrap_or(path);
+        self.files = std::mem::take(&mut self.files).into_iter().map(|(k, v)| (rekey(k), v)).collect();
+        self.dirs = std::mem::take(&mut self.dirs).into_iter().map(rekey).collect();
+        self.names = std::mem::take(&mut self.names).into_iter().map(|(k, v)| (rekey(k), v)).collect();
+        self.names.insert(new, last_component(to).to_string());
+        self.version += 1;
+        true
     }
 
     /// Reported free space on `drive` (`'A'` or `'C'`, either case).
@@ -320,6 +531,11 @@ fn normalise(path: &str) -> Option<String> {
         out.push_str(&part.to_ascii_uppercase());
     }
     Some(out)
+}
+
+/// The last component of a path, spelled as given.
+fn last_component(path: &str) -> &str {
+    path.trim_end_matches(['\\', '/']).rsplit(['\\', '/', ':']).next().unwrap_or(path)
 }
 
 /// Split a key into (parent key, last component). `None` for the root.

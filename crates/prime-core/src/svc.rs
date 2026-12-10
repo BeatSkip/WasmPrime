@@ -164,8 +164,7 @@
 //!                              u16 1s at +0x6e/+0x70
 //! 0x100eb FSGetDiskRoomState  (unk0, info*) → 0; the free u32 at info+52 is
 //!                              the attached workspace's measurement (0 with none)
-//! 0x10119 GetCurrentPathA     () → pointer to the settings' current_path (ASCII),
-//!                              stable
+//! 0x10119 GetCurrentPathA     () → `\\.\ARMFIR.ROM`, the running program
 //! 0x10145 AllocBlock          (size) → same as lmalloc (name-only evidence:
 //!                              the reversed prototype is unknown)
 //! ```
@@ -196,8 +195,8 @@
 //!                              writes the four DOS 8.3 parts into guest RAM
 //! 0x100c6 _afnmerge           (path*,drive,dir,base,suffix) → mask, rebuilds
 //!                              the path (adds the `:` a bare drive lacks)
-//! 0x100ec _OpenFile           (path,mode) → handle 0x1000+index for the built-in
-//!                              table, 0 (and last error 0x02) otherwise
+//! 0x100ec _OpenFile           (path,mode) → address of a 32-byte guest descriptor,
+//!                              0 (and last error 0x02) when there is no such file
 //! 0x100ef _CloseFile          (handle) → 1, releases the handle
 //! 0x100cb _filesize           (handle) → the open file's size (real bytes for
 //!                              workspace files, 0 for built-in entries)
@@ -278,7 +277,7 @@
 
 use crate::cpu::Cpu;
 use crate::vfs::{Entry, Vfs};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -816,7 +815,7 @@ pub struct Settings {
     pub rtc_epoch_secs: u32,
     /// Master-ID serial the guest reads back.
     pub serial: u32,
-    /// The guest's working directory (`GetCurrentPathA`), ASCII.
+    /// The guest's working directory: the drive `FSGetDiskRoomState` reports.
     pub current_path: &'static str,
     /// Instructions per tick — the recorded timer ratio, the same number the
     /// CLI pushes into the timer block for the same run
@@ -966,6 +965,7 @@ fn enqueue_input_packet(packet: UiEventPacket) -> bool {
             return false;
         }
         queue.push_back(packet);
+        signal();
         true
     })
 }
@@ -1046,16 +1046,24 @@ struct FindHandle {
 /// (`_ReadFile` copies from it and advances it,
 /// refs/primeshim/src/filesystem.c:1586).
 pub struct OpenFile {
-    /// The handle the guest sees (`0x1000 + index` for built-in entries,
-    /// `0x2000 + n` upward for workspace files).
+    /// The handle: the address of the file's 32-byte descriptor in guest RAM.
     pub handle: u32,
-    /// The file's normalised DOS path — also the dedup key: opening the same
-    /// path twice yields the same handle, as this layer always has.
-    pub path: String,
-    /// The file's contents; empty for built-in table entries.
-    pub bytes: Vec<u8>,
-    /// Read position, advanced by this module's `_ReadFile` arm.
-    pub pos: usize,
+    /// The whole file's contents, shared with every sub-file opened on it;
+    /// empty for built-in table entries.
+    pub bytes: std::rc::Rc<Vec<u8>>,
+}
+
+/// `loader_file_descriptor_t` (refs/primeshim/src/filesystem.c:1438). The
+/// window and cursor live in guest memory because the firmware edits them: it
+/// skips its resource container's header by moving base and size itself
+/// (0x30615a0c).
+mod descriptor {
+    pub const SIZE: u32 = 0x20;
+    pub const PARENT: u32 = 0x04;
+    pub const BASE: u32 = 0x08;
+    pub const LEN: u32 = 0x0c;
+    pub const POS: u32 = 0x10;
+    pub const IS_SUB_FILE: u32 = 0x14;
 }
 
 /// The five `\\?\` kernel devices the device table routes
@@ -1272,10 +1280,8 @@ struct State {
     generation: u32,
     arena_start: u32,
     arena_end: u32,
-    bump: u32,
+    heap: crate::heap::Heap,
     objects: Vec<Obj>,
-    /// Live blocks handed out by `lmalloc`/`AllocBlock`: (addr, size).
-    blocks: Vec<(u32, u32)>,
     queues: Vec<Queue>,
     lcd: LcdState,
     /// First-hit order and per-entry counters.
@@ -1318,17 +1324,9 @@ struct State {
     strings: Vec<(u32, u32)>,
     /// Virtual milliseconds accumulated by `OSSleep`.
     slept_ms: u64,
-    /// Tiny in-RAM file table: `(normalised name, size)`. This is the
-    /// no-workspace fallback — entries exist so the firmware's probes take
-    /// their "opened it, it is empty" paths; the size is always 0 because the
-    /// bytes, when there are any, come from the attached workspace instead.
-    files: Vec<(String, u32)>,
     /// Open files: the guest's handle, the path it was opened by, its bytes
     /// (empty for built-in table entries), and the read cursor.
     open_files: Vec<OpenFile>,
-    /// Next handle for a workspace-backed open (built-in entries keep their
-    /// `0x1000 + index` handles; these start above that range).
-    next_open_handle: u32,
     /// Open `\\?\` kernel devices: (handle, kind). The boot opens three
     /// (ARCH, BACK, FACTORY — the audit's §3.2 side-discovery 3), so the
     /// table stays small; there is no cap to exhaust.
@@ -1358,6 +1356,11 @@ struct State {
     settings: Settings,
     /// Next virtual millisecond at which an idle indicator event may be emitted.
     next_indicator_ms: u64,
+    /// `SetEventType` mask; everything enabled at boot.
+    event_mask: u32,
+    /// Open `FILE*` streams.
+    streams: Vec<Stream>,
+    next_stream: u32,
 }
 
 impl State {
@@ -1366,9 +1369,8 @@ impl State {
             generation: 0,
             arena_start: 0,
             arena_end: 0,
-            bump: 0,
+            heap: Default::default(),
             objects: Vec::new(),
-            blocks: Vec::new(),
             queues: Vec::new(),
             lcd: LcdState::default(),
             order: Vec::new(),
@@ -1387,9 +1389,7 @@ impl State {
             stub: 0,
             strings: Vec::new(),
             slept_ms: 0,
-            files: Vec::new(),
             open_files: Vec::new(),
-            next_open_handle: 0x2000,
             device_handles: Vec::new(),
             next_device_handle: DEVICE_HANDLE_BASE + 1,
             find_handles: Vec::new(),
@@ -1401,6 +1401,9 @@ impl State {
             call_seq: 0,
             settings: Settings::default(),
             next_indicator_ms: 1000,
+            event_mask: u32::MAX,
+            streams: Vec::new(),
+            next_stream: 0x0100_0000,
         }
     }
 
@@ -1453,38 +1456,21 @@ impl State {
         // Stamp the CPU so the *next* boot (a fresh `Soc`, hence `svc_heap`
         // back to 0) is detectable as a new machine.
         cpu.svc_heap = GENERATION;
-        let base = cpu.bus.base;
-        let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
-        // Keep the arena below the firmware stack and above the image, so an
-        // object pointer can never alias code or the guest's own stack.
-        let mut end = ram_end.saturating_sub(STACK_RESERVE);
-        let mut start = end.saturating_sub(ARENA_BYTES);
-        let floor = cpu.image_end.max(base);
-        if start < floor {
-            start = floor;
-        }
-        if end <= start {
-            end = start.saturating_add(ARENA_BYTES);
-        }
+        let (start, end) = arena_bounds(cpu);
         self.arena_start = start;
         self.arena_end = end;
-        self.bump = start;
+        self.heap = crate::heap::Heap::new(start, end);
     }
 
     // -- allocation ---------------------------------------------------------
 
-    /// Bump-allocate `size` zeroed bytes, 8-byte aligned. `None` when the
+    /// Allocate `size` zeroed bytes, 8-byte aligned. `None` when the
     /// arena is exhausted (reported as a NULL handle, the guest's own OOM path).
     fn alloc(&mut self, cpu: &mut Cpu, size: u32) -> Option<u32> {
-        let size = (size.max(8) + 7) & !7;
-        let addr = self.bump;
-        let next = addr.checked_add(size)?;
-        if next > self.arena_end {
-            return None;
-        }
-        self.bump = next;
-        for off in (0..size).step_by(4) {
-            cpu.bus.write32(addr + off, 0);
+        let (addr, size) = self.heap.alloc(size)?;
+        let off = addr.wrapping_sub(cpu.bus.base) as usize;
+        if let Some(bytes) = cpu.bus.ram.get_mut(off..off + size as usize) {
+            bytes.fill(0);
         }
         Some(addr)
     }
@@ -1862,58 +1848,67 @@ impl State {
     /// source. Without one, the built-in table keeps the old behaviour (the
     /// entry exists, its length is 0) so the no-workspace boot takes the same
     /// paths it always did.
-    fn open_file(&mut self, name: &str) -> u32 {
-        let key = normalise_path(name);
-        // One open file per path, whichever source served it: a second open
-        // of the same file returns the first handle (and its cursor).
-        if let Some(open) = self.open_files.iter().find(|f| f.path == key) {
-            return open.handle;
-        }
-        let bytes = WORKSPACE
-            .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(name)));
-        if let Some(bytes) = bytes {
-            let handle = self.next_open_handle;
-            self.next_open_handle += 1;
-            self.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
-            return handle;
-        }
-        self.open_builtin(&key)
-    }
-
-    /// Open an entry of the byte-less built-in table (see the module docs):
-    /// no workspace is attached, or the workspace does not know the name.
-    fn open_builtin(&mut self, key: &str) -> u32 {
-        if self.files.is_empty() {
-            // What the shim's runtime supplies, minus the bytes: the firmware
-            // needs the current directory and its data file to exist so that
-            // "file not found" paths are not taken before they have to be.
-            for (name, size) in [
-                ("A:\\", 0u32),
-                ("A:\\DUMMY.DAT", 0),
-                ("A:\\WINDOW", 0),
-                ("A:\\WINDOW\\SYSTEM", 0),
-                ("A:\\WINDOW\\SYSTEM\\SDKLIB.DLL", 0),
-            ] {
-                self.files.push((name.to_string(), size));
-            }
-        }
-        let index = match self.files.iter().position(|(n, _)| n == key) {
-            Some(index) => index,
+    fn open_file(&mut self, cpu: &mut Cpu, name: &str) -> u32 {
+        // What the shim's runtime supplies, minus the bytes: the firmware needs
+        // these to exist so that "file not found" paths are not taken before
+        // they have to be.
+        const BUILTIN: [&str; 5] = [
+            "A:\\",
+            "A:\\DUMMY.DAT",
+            "A:\\WINDOW",
+            "A:\\WINDOW\\SYSTEM",
+            "A:\\WINDOW\\SYSTEM\\SDKLIB.DLL",
+        ];
+        let bytes = match with_vfs(None, |vfs| vfs.resolve(name)) {
+            Some(bytes) => bytes,
+            None if BUILTIN.contains(&normalise_path(name).as_str()) => Vec::new(),
             None => return 0,
         };
-        let handle = 0x1000 + index as u32;
-        self.open_files.push(OpenFile { handle, path: key.to_string(), bytes: Vec::new(), pos: 0 });
+        let len = bytes.len() as u32;
+        self.open_window(cpu, bytes.into(), 0, 0, len)
+    }
+
+    /// Mint a descriptor for `len` bytes at `base`; 0 when the heap is full.
+    fn open_window(
+        &mut self,
+        cpu: &mut Cpu,
+        bytes: std::rc::Rc<Vec<u8>>,
+        parent: u32,
+        base: u32,
+        len: u32,
+    ) -> u32 {
+        let Some(handle) = self.alloc(cpu, descriptor::SIZE) else {
+            return 0;
+        };
+        cpu.bus.write32(handle + descriptor::PARENT, parent);
+        cpu.bus.write32(handle + descriptor::BASE, base);
+        cpu.bus.write32(handle + descriptor::LEN, len);
+        cpu.bus.write16(handle + descriptor::IS_SUB_FILE, (parent != 0) as u32);
+        self.open_files.push(OpenFile { handle, bytes });
         handle
+    }
+
+    /// Close a file handle; `false` when it is not one of ours.
+    fn close_file(&mut self, handle: u32) -> bool {
+        let Some(pos) = self.open_files.iter().position(|f| f.handle == handle) else {
+            return false;
+        };
+        self.open_files.remove(pos);
+        self.heap.free(handle);
+        true
+    }
+
+    fn file_bytes(&self, handle: u32) -> Option<std::rc::Rc<Vec<u8>>> {
+        self.open_files.iter().find(|f| f.handle == handle).map(|f| f.bytes.clone())
     }
 
     /// The open file's size: the real byte count for workspace files, 0 for
     /// built-in entries (`_filesize`, refs/primeshim/src/filesystem.c:1173).
-    fn file_size(&self, handle: u32) -> u32 {
-        self.open_files
-            .iter()
-            .find(|f| f.handle == handle)
-            .map(|f| f.bytes.len() as u32)
-            .unwrap_or(0)
+    fn file_size(&self, cpu: &mut Cpu, handle: u32) -> u32 {
+        match self.file_bytes(handle) {
+            Some(_) => cpu.bus.read32(handle + descriptor::LEN),
+            None => 0,
+        }
     }
 
     /// The handler stub the firmware may install as a default vector and call.
@@ -2033,6 +2028,54 @@ thread_local! {
     static INPUT_QUEUE: RefCell<VecDeque<UiEventPacket>> = RefCell::new(VecDeque::new());
 }
 
+thread_local! {
+    /// Counts everything that could satisfy a blocked wait; a parked guest
+    /// thread retries its service when this moved since it parked.
+    static SIGNALS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn signal() {
+    SIGNALS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+pub(crate) fn signals() -> u64 {
+    SIGNALS.with(Cell::get)
+}
+
+/// Milliseconds of virtual time since boot. Executed instructions are the only
+/// clock, scaled so it agrees with the timer block: one tick is 80 µs
+/// (`refs/primeshim/src/timer.c:17`), whatever number of steps that takes.
+pub fn clock_ms(cpu: &Cpu) -> u64 {
+    clock_us(cpu) / 1000
+}
+
+/// The same clock in µs.
+pub(crate) fn clock_us(cpu: &Cpu) -> u64 {
+    let (since, us) = cpu.clock_anchor;
+    us + (cpu.instructions - since) * 80 / cpu.bus.timer.steps_per_tick() as u64
+}
+
+/// The instruction count at which [`clock_ms`] reaches `ms`.
+pub(crate) fn steps_at_ms(cpu: &Cpu, ms: u64) -> u64 {
+    let (since, us) = cpu.clock_anchor;
+    let wait = ms.saturating_mul(1000).saturating_sub(us);
+    since.saturating_add(wait.saturating_mul(cpu.bus.timer.steps_per_tick() as u64).div_ceil(80))
+}
+
+/// Swap in the resuming guest thread's `OSGetLastError` value, which the
+/// reference keeps per thread (refs/primeu2/PrimU/svc_thread.cpp:277-293).
+pub(crate) fn replace_last_error(value: u32) -> u32 {
+    STATE.with(|cell| std::mem::replace(&mut cell.borrow_mut().last_error, value))
+}
+
+/// A `short` timeout in ms; -1 waits forever.
+fn wait_timeout(raw: u32) -> u64 {
+    match raw & 0xffff {
+        0xffff => crate::sched::FOREVER,
+        ms => ms as u64,
+    }
+}
+
 fn take_queued_input() -> Option<UiEventPacket> {
     INPUT_QUEUE.with(|queue| queue.borrow_mut().pop_front())
 }
@@ -2055,14 +2098,27 @@ pub fn attach_workspace(vfs: Vfs) {
     WORKSPACE.with(|cell| *cell.borrow_mut() = Some(vfs));
 }
 
-/// Start of the HLE object arena, after synchronizing this CPU's per-boot state.
-/// The coroutine scheduler uses the adjacent free DRAM below it for guest stacks.
-pub fn hle_arena_start(cpu: &mut Cpu) -> u32 {
-    STATE.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.sync(cpu);
-        st.arena_start
-    })
+/// Look at (or change) the attached workspace; `None` when there is none.
+pub fn with_workspace<R>(f: impl FnOnce(&mut Vfs) -> R) -> Option<R> {
+    WORKSPACE.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+/// The HLE object arena `[start, end)` for this CPU's memory map.
+///
+/// A pure function of the map: the scheduler places guest stacks below `start`
+/// while the machine is still being built, and must not touch the per-boot
+/// service state (which initialises lazily, on the first dispatch) to learn it.
+pub(crate) fn arena_bounds(cpu: &Cpu) -> (u32, u32) {
+    let base = cpu.bus.base;
+    let ram_end = base.wrapping_add(cpu.bus.ram.len() as u32);
+    // Keep the arena below the firmware stack and above the image, so an
+    // object pointer can never alias code or the guest's own stack.
+    let mut end = ram_end.saturating_sub(STACK_RESERVE);
+    let start = end.saturating_sub(ARENA_BYTES).max(cpu.image_end.max(base));
+    if end <= start {
+        end = start.saturating_add(ARENA_BYTES);
+    }
+    (start, end)
 }
 
 /// Live directory enumerations (`_wfindfirst` handles), for tests and reports.
@@ -2175,6 +2231,11 @@ pub fn dispatch(cpu: &mut Cpu, pc: u32, number: u32) -> u32 {
         st.sync(cpu);
         let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
         let (value, implemented) = invoke(&mut st, cpu, pc, number);
+        if cpu.wait.parked {
+            // The call blocks: it has not happened yet, so it is neither
+            // counted nor returned from. The scheduler re-executes the `svc`.
+            return args[0];
+        }
         st.note_call(pc, number, implemented);
         st.record(RecentCall { pc, number, args, ret: value, ordinal: 0 });
         if GATE_RETURN.load(Ordering::Relaxed) && veneer_returns_to_caller(cpu, pc) {
@@ -2280,7 +2341,26 @@ mod s {
     pub const LCALLOC: u32 = 0x10038;
     pub const LREALLOC: u32 = 0x10039;
     pub const LFREE: u32 = 0x1003a;
+    pub const SET_AUTO_POWER_OFF: u32 = 0x1002f;
+    pub const SYS_POWER_OFF: u32 = 0x10032;
+    pub const BATTERY_LOW_CHECK: u32 = 0x10036;
+    pub const SET_SYSTEM_VARIABLE: u32 = 0x1004c;
+    pub const FCLOSE: u32 = 0x100ca;
+    pub const FFLUSHALL: u32 = 0x100cd;
+    pub const FSEEK: u32 = 0x100cf;
+    pub const FTELL: u32 = 0x100d0;
+    pub const FREAD: u32 = 0x100d4;
+    pub const FWRITE: u32 = 0x100d7;
+    pub const GET_PROFILE_STRING: u32 = 0x10111;
+    pub const WRITE_PROFILE_STRING: u32 = 0x10112;
+    pub const WFOPEN: u32 = 0x1026f;
+    pub const WREMOVE: u32 = 0x10274;
+    pub const WRENAME: u32 = 0x10275;
+    pub const WRMDIR: u32 = 0x10278;
+    pub const WCHDIR: u32 = 0x10279;
     pub const GET_EVENT: u32 = 0x1003f;
+    pub const SET_EVENT_TYPE: u32 = 0x10041;
+    pub const GET_EVENT_TYPE: u32 = 0x10042;
     // P3 display & GDI pane services (interruptmap.txt:103-152, 710)
     pub const SET_TRANSPARENT_COLOR: u32 = 0x10065;
     pub const GET_TRANSPARENT_COLOR: u32 = 0x10066;
@@ -2329,6 +2409,9 @@ mod s {
     pub const OPEN_FILE: u32 = 0x100ec;
     pub const CLOSE_FILE: u32 = 0x100ef;
     pub const READ_FILE: u32 = 0x100f0;
+    pub const FSEEK_FILE: u32 = 0x100f1;
+    pub const FILE_SIZE: u32 = 0x100f2;
+    pub const OPEN_SUB_FILE: u32 = 0x100f3;
     pub const FILESIZE: u32 = 0x100cb;
     pub const GET_MODULE_FILE_NAME_A: u32 = 0x10287;
     pub const LOAD_LIBRARY_A: u32 = 0x10286;
@@ -2362,6 +2445,144 @@ fn write_guest_bytes(cpu: &mut Cpu, addr: u32, bytes: &[u8]) -> bool {
     let offset = (addr - cpu.bus.base) as usize;
     cpu.bus.ram[offset..offset + bytes.len()].copy_from_slice(bytes);
     true
+}
+
+// ---- files ---------------------------------------------------------------
+
+/// Run `f` on the attached workspace, or answer `absent` when there is none.
+fn with_vfs<R>(absent: R, f: impl FnOnce(&mut Vfs) -> R) -> R {
+    WORKSPACE.with(|cell| match cell.borrow_mut().as_mut() {
+        Some(vfs) => f(vfs),
+        None => absent,
+    })
+}
+
+/// A `FILE*`: a cursor over a workspace file. The bytes stay in the [`Vfs`], so
+/// every stream on a path sees the same contents.
+struct Stream {
+    handle: u32,
+    path: String,
+    pos: usize,
+    readable: bool,
+    writable: bool,
+    append: bool,
+}
+
+impl Stream {
+    /// C `fopen` semantics for `r`/`w`/`a` with optional `+`.
+    fn open(path: &str, mode: &str, handle: u32) -> Option<Self> {
+        let plus = mode.contains('+');
+        let kind = mode.chars().next()?;
+        let opened = with_vfs(false, |vfs| match kind {
+            'r' => vfs.file(path).is_some(),
+            'w' => vfs.create(path),
+            'a' => vfs.file(path).is_some() || vfs.create(path),
+            _ => false,
+        });
+        opened.then(|| Self {
+            handle,
+            path: path.to_string(),
+            pos: 0,
+            readable: kind == 'r' || plus,
+            writable: kind != 'r' || plus,
+            append: kind == 'a',
+        })
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> usize {
+        if !self.readable {
+            return 0;
+        }
+        let n = with_vfs(0, |vfs| {
+            let rest = vfs.file(&self.path).and_then(|b| b.get(self.pos..)).unwrap_or_default();
+            let n = out.len().min(rest.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            n
+        });
+        self.pos += n;
+        n
+    }
+
+    /// Writing past the end zero-fills the gap, like a sparse seek in C.
+    fn write(&mut self, data: &[u8]) -> usize {
+        if !self.writable {
+            return 0;
+        }
+        let end = with_vfs(None, |vfs| {
+            let bytes = vfs.file_mut(&self.path)?;
+            let pos = if self.append { bytes.len() } else { self.pos };
+            let end = pos.checked_add(data.len())?;
+            if bytes.len() < end {
+                bytes.resize(end, 0);
+            }
+            bytes[pos..end].copy_from_slice(data);
+            Some(end)
+        });
+        match end {
+            Some(end) => {
+                self.pos = end;
+                data.len()
+            }
+            None => 0,
+        }
+    }
+
+    /// `whence`: 0 from the start, 1 from here, 2 from the end.
+    fn seek(&mut self, offset: i32, whence: u32) -> Option<()> {
+        let from = match whence & 0xffff {
+            0 => 0,
+            1 => self.pos,
+            2 => with_vfs(None, |vfs| vfs.file(&self.path).map(Vec::len))?,
+            _ => return None,
+        };
+        self.pos = from.checked_add_signed(offset as isize)?;
+        Some(())
+    }
+}
+
+/// The `[section]` a line opens, if it is a section header.
+fn ini_section(line: &str) -> Option<&str> {
+    Some(line.trim().strip_prefix('[')?.split(']').next()?.trim())
+}
+
+/// `key=value`, trimmed; `None` for comments and anything else.
+fn ini_entry(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with([';', '#']) {
+        return None;
+    }
+    line.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
+}
+
+fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
+    text.lines()
+        .skip_while(|l| ini_section(l) != Some(section))
+        .skip(1)
+        .take_while(|l| ini_section(l).is_none())
+        .filter_map(ini_entry)
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+}
+
+/// `text` with `key` set in `section` (added if missing), or removed.
+fn ini_set(text: &str, section: &str, key: &str, value: Option<&str>) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let start = match lines.iter().position(|l| ini_section(l) == Some(section)) {
+        Some(at) => at + 1,
+        None => {
+            lines.push(format!("[{section}]"));
+            lines.len()
+        }
+    };
+    let end = lines[start..].iter().position(|l| ini_section(l).is_some()).map_or(lines.len(), |n| start + n);
+    let at = (start..end).find(|&i| ini_entry(&lines[i]).is_some_and(|(k, _)| k == key));
+    match (at, value) {
+        (Some(i), Some(v)) => lines[i] = format!("{key}={v}"),
+        (Some(i), None) => drop(lines.remove(i)),
+        (None, Some(v)) => lines.insert(end, format!("{key}={v}")),
+        (None, None) => {}
+    }
+    lines.iter().map(|l| format!("{l}\r\n")).collect()
 }
 
 // ---- guest strings ------------------------------------------------------
@@ -2968,19 +3189,20 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             }
         }
         s::OS_WAKEUP_THREAD => {
-            // Nothing blocks in a serial core, so a wake-up is always "fine".
+            // `Scheduler::on_service` ends the target's sleep.
             st.last_error = OS_ERR_OK;
             (1, true)
         }
         s::OS_EXIT_THREAD => {
-            // The calling thread cannot be unwound without a scheduler; the
-            // firmware's exit path continues on the current stack.
+            // `Scheduler::on_service` retires the calling thread.
             st.last_error = OS_ERR_OK;
             (0, true)
         }
         s::OS_SLEEP => {
-            // Serial HLE: a sleep is "the whole machine was idle for this
-            // long". Advance the virtual clock and return the slept amount.
+            if cpu.wait.park(clock_ms(cpu), a0 as u64) || cpu.wait.thread != 0 {
+                return (a0, true);
+            }
+            // No scheduler behind the call: advance the virtual clock instead.
             st.slept_ms = st.slept_ms.saturating_add(a0 as u64);
             (a0, true)
         }
@@ -3002,11 +3224,12 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             }
             let count = cpu.bus.read16(a0 + 0x08) & 0xffff;
             if count == 0 {
-                // A real wait would block; a serial core reports a timeout so
-                // the firmware keeps making progress instead of deadlocking.
-                // The unsatisfiable wait is *reported* (spec §8.4): one row
-                // per object, one wait per call.
-                st.note_wait(a0, "semaphore", pc, cpu.instructions);
+                // The unsatisfied wait is *reported* (spec §8.4): one row per
+                // object, one wait per call. Then it blocks, or times out.
+                if cpu.wait.first_attempt() {
+                    st.note_wait(a0, "semaphore", pc, cpu.instructions);
+                }
+                cpu.wait.park(clock_ms(cpu), wait_timeout(a1));
                 (WAIT_TIMEOUT, true)
             } else {
                 cpu.bus.write16(a0 + 0x08, count - 1);
@@ -3021,6 +3244,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             let count = cpu.bus.read16(a0 + 0x08) & 0xffff;
             cpu.bus.write16(a0 + 0x08, (count + 1).min(0x7fff));
             st.note_set(a0, "semaphore");
+            signal();
             (1, true)
         }
         s::OS_CLOSE_SEMAPHORE => {
@@ -3048,10 +3272,13 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             }
             let flag = cpu.bus.read32(a0 + 0x04);
             if flag == 0 {
-                // An unset event answers WAIT_TIMEOUT at once; the wait is
-                // *reported* (spec §8.4): one row per object, one wait per
-                // call — `OS_SET_EVENT` closes it.
-                st.note_wait(a0, "event", pc, cpu.instructions);
+                // The wait is *reported* (spec §8.4): one row per object, one
+                // wait per call — `OS_SET_EVENT` closes it. Then it blocks, or
+                // times out.
+                if cpu.wait.first_attempt() {
+                    st.note_wait(a0, "event", pc, cpu.instructions);
+                }
+                cpu.wait.park(clock_ms(cpu), wait_timeout(a1));
                 return (WAIT_TIMEOUT, true);
             }
             let latch = cpu.bus.read16(a0 + 0x08);
@@ -3067,6 +3294,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             }
             cpu.bus.write32(a0 + 0x04, 1);
             st.note_set(a0, "event");
+            signal();
             (1, true)
         }
         s::OS_RESET_EVENT => {
@@ -3105,16 +3333,27 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
         s::OS_ENTER_CRITICAL | s::OS_LEAVE_CRITICAL | s::OS_DELETE_CRITICAL => {
             if number != s::OS_DELETE_CRITICAL && st.is_object(a0, Kind::CritSec) {
                 let depth = cpu.bus.read32(a0 + 0x08);
-                let depth = if number == s::OS_ENTER_CRITICAL {
+                let me = cpu.wait.thread;
+                if number == s::OS_ENTER_CRITICAL {
+                    // Recursive for its owner, blocking for everyone else
+                    // (refs/primeshim/src/system_shim.c:202-226).
+                    let owner = cpu.bus.read32(a0 + 0x0c);
+                    if depth > 0 && owner != me && cpu.wait.park(0, crate::sched::FOREVER) {
+                        return (0, true);
+                    }
                     // The emulator-side depth mirrors the guest's entered
                     // count (the delivery mask's second half, spec §8.4).
                     st.cs_depth = st.cs_depth.wrapping_add(1);
-                    depth.wrapping_add(1)
+                    cpu.bus.write32(a0 + 0x08, depth.wrapping_add(1));
+                    cpu.bus.write32(a0 + 0x0c, me);
                 } else {
                     st.cs_depth = st.cs_depth.saturating_sub(1);
-                    depth.saturating_sub(1)
-                };
-                cpu.bus.write32(a0 + 0x08, depth);
+                    cpu.bus.write32(a0 + 0x08, depth.saturating_sub(1));
+                    if depth <= 1 {
+                        cpu.bus.write32(a0 + 0x0c, 0);
+                        signal();
+                    }
+                }
             }
             (0, true)
         }
@@ -3723,84 +3962,66 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
         s::GET_TIMER1_HANDLER => (st.timer1_handler, true),
 
         // ---- heap ---------------------------------------------------------
-        s::LMALLOC | s::ALLOC_BLOCK => {
-            let addr = match st.alloc(cpu, a0) {
-                Some(addr) => addr,
+        s::LMALLOC | s::ALLOC_BLOCK | s::LCALLOC => {
+            let size = match number {
+                s::LCALLOC => a0.saturating_mul(a1.max(1)),
+                _ => a0,
+            };
+            match st.alloc(cpu, size) {
+                Some(addr) => {
+                    st.last_error = OS_ERR_OK;
+                    (addr, true)
+                }
                 None => {
                     st.last_error = OS_ERR_NO_MEMORY;
-                    return (0, true);
+                    (0, true)
                 }
-            };
-            st.blocks.push((addr, a0.max(8)));
-            st.last_error = OS_ERR_OK;
-            (addr, true)
-        }
-        s::LCALLOC => {
-            let total = a0.saturating_mul(if a1 == 0 { 1 } else { a1 });
-            let addr = match st.alloc(cpu, total) {
-                Some(addr) => addr,
-                None => {
-                    st.last_error = OS_ERR_NO_MEMORY;
-                    return (0, true);
-                }
-            };
-            st.blocks.push((addr, total.max(8)));
-            st.last_error = OS_ERR_OK;
-            (addr, true)
+            }
         }
         s::LREALLOC => {
-            if a0 == 0 {
-                // realloc(NULL, n) behaves like malloc(n).
-                return invoke(st, cpu, 0, s::LMALLOC);
-            }
-            let old_size = st
-                .blocks
-                .iter()
-                .find(|(addr, _)| *addr == a0)
-                .map(|(_, size)| *size)
-                .unwrap_or(0);
-            let new_size = a1.max(8);
-            if new_size <= old_size {
+            // realloc(NULL, n) behaves like malloc(n); a shrink keeps its place.
+            let old_size = st.heap.size(a0).unwrap_or(0);
+            if a0 != 0 && a1 <= old_size {
                 return (a0, true);
             }
-            let new_addr = match st.alloc(cpu, new_size) {
-                Some(addr) => addr,
-                None => {
-                    st.last_error = OS_ERR_NO_MEMORY;
-                    return (0, true);
-                }
+            let Some(new_addr) = st.alloc(cpu, a1) else {
+                st.last_error = OS_ERR_NO_MEMORY;
+                return (0, true);
             };
             for off in (0..old_size).step_by(4) {
                 let v = cpu.bus.read32(a0 + off);
                 cpu.bus.write32(new_addr + off, v);
             }
-            st.blocks.retain(|(addr, _)| *addr != a0);
-            st.blocks.push((new_addr, new_size));
+            st.heap.free(a0);
             st.last_error = OS_ERR_OK;
             (new_addr, true)
         }
         s::LFREE => {
-            // The last block can be handed back by rolling the bump pointer;
-            // older blocks simply stay allocated (a bump heap has no free list).
-            if let Some(pos) = st.blocks.iter().position(|(addr, _)| *addr == a0) {
-                let (addr, size) = st.blocks.remove(pos);
-                if addr.wrapping_add((size.max(8) + 7) & !7) == st.bump {
-                    st.bump = addr;
-                }
-            }
+            st.heap.free(a0);
             // `_lfree` returns the pointer it was given (primeu2 does the same).
             (a0, true)
         }
         s::GET_EVENT => {
-            let now_ms = st.slept_ms.saturating_add(cpu.instructions / 1000);
-            let packet = take_queued_input()
-                .or_else(|| st.take_indicator_if_due(now_ms))
-                .unwrap_or_else(|| UiEventPacket::zeroed(0));
+            let clock = clock_ms(cpu);
+            let packet = match take_queued_input()
+                .or_else(|| st.take_indicator_if_due(st.slept_ms + clock))
+            {
+                Some(packet) => packet,
+                // Idle: block until input arrives or the next 1 Hz heartbeat is
+                // due. A caller that cannot block gets an INVALID packet.
+                None => {
+                    let next = st.next_indicator_ms.saturating_sub(st.slept_ms + clock);
+                    if cpu.wait.park(clock, next) {
+                        return (0, true);
+                    }
+                    UiEventPacket::zeroed(0)
+                }
+            };
             write_guest_bytes(cpu, a0, &packet.bytes);
-            // GetEvent's references return 0; an empty queue writes INVALID
-            // until the scheduler can actually block this guest thread.
             (0, true)
         }
+        s::SET_EVENT_TYPE => (std::mem::replace(&mut st.event_mask, a0), true),
+        s::GET_EVENT_TYPE => (st.event_mask, true),
 
         // ---- time ---------------------------------------------------------
         s::GET_SYS_TIME => {
@@ -3813,7 +4034,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             // clock — the same feed gives the same answers on every host.
             let epoch_ms = st.settings.rtc_epoch_secs as u64 * 1000
                 + st.slept_ms
-                + cpu.instructions / 1000;
+                + clock_ms(cpu);
             let fields = system_time_fields(epoch_ms);
             // `SystemTime` is eight consecutive u16 fields
             // (refs/primeshim/src/system_shim.c:282): a 2-byte stride. Writing
@@ -3851,14 +4072,10 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
 
         // ---- filesystem-adjacent path queries -----------------------------
         s::GET_CURRENT_PATH_A => {
-            // The settings' working directory — the same "A:\" the layer
-            // always answered, now feed-driven. The guest copy is cached per
-            // *content*, so a settings change mid-boot cannot serve the stale
-            // string.
-            let path = st.settings.current_path;
-            let tag =
-                0x119u32 ^ path.bytes().fold(0u32, |h, b| h.wrapping_mul(31) ^ b as u32);
-            let addr = st.cstr(cpu, tag, path);
+            // The path of the running *program*, not a directory: the firmware
+            // opens its resource container (fonts, strings, bitmaps) only when
+            // this starts with `\\.\` (0x3061530c).
+            let addr = st.cstr(cpu, 0x119, "\\\\.\\ARMFIR.ROM");
             (addr, true)
         }
 
@@ -3974,10 +4191,10 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                     Some(addr) => st.process_desc = addr,
                     None => return (0, true),
                 }
+                cpu.bus.write32(st.process_desc + 0x58, 1);
+                let datfile = st.open_file(cpu, "A:\\DUMMY.DAT");
+                cpu.bus.write32(st.process_desc + 0x70, datfile);
             }
-            cpu.bus.write32(st.process_desc + 0x58, 1);
-            let datfile = st.open_file("A:\\DUMMY.DAT");
-            cpu.bus.write32(st.process_desc + 0x70, datfile);
             (st.process_desc, true)
         }
         s::AFN_SPLIT => {
@@ -4002,7 +4219,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
         }
         s::OPEN_FILE => {
             let path = read_cstr(cpu, a0, DOS_PATHNAME_MAX + 1);
-            let handle = st.open_file(&path);
+            let handle = st.open_file(cpu, &path);
             if handle == 0 {
                 st.last_error = OS_ERR_FILE_NOT_FOUND;
             }
@@ -4012,15 +4229,161 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             // _CloseFile (refs/primeshim/src/filesystem.c:1548) fcloses and
             // answers 0; this layer answers 1 for a handle it held (the
             // divergence the state table records) and 0 for anyone else's.
-            match st.open_files.iter().position(|f| f.handle == a0) {
-                Some(pos) => {
-                    st.open_files.remove(pos);
-                    (1, true)
+            (st.close_file(a0) as u32, true)
+        }
+        s::FILESIZE => match st.streams.iter().find(|f| f.handle == a0) {
+            Some(f) => (with_vfs(0, |vfs| vfs.file(&f.path).map_or(0, |b| b.len() as u32)), true),
+            None => (st.file_size(cpu, a0), true),
+        },
+
+        // ---- the resource container: files within `A:\dummy.DAT` ------------
+        s::FILE_SIZE => (st.file_size(cpu, a0), true),
+        s::FSEEK_FILE => {
+            if st.file_bytes(a0).is_none() {
+                return (u32::MAX, true);
+            }
+            let len = cpu.bus.read32(a0 + descriptor::LEN);
+            let from = match a2 {
+                0 => 0,
+                1 => cpu.bus.read32(a0 + descriptor::POS),
+                2 => len,
+                _ => return (u32::MAX, true),
+            };
+            match from.checked_add_signed(a1 as i32) {
+                Some(pos) if pos <= len => {
+                    cpu.bus.write32(a0 + descriptor::POS, pos);
+                    (0, true)
                 }
-                None => (0, true),
+                _ => (u32::MAX, true),
             }
         }
-        s::FILESIZE => (st.file_size(a0), true),
+        s::OPEN_SUB_FILE => {
+            // (parent, offset, size): a handle on that slice of the parent. It
+            // outlives the parent, which the firmware closes straight away.
+            let Some(bytes) = st.file_bytes(a0) else {
+                return (0, true);
+            };
+            if a1.saturating_add(a2) > cpu.bus.read32(a0 + descriptor::LEN) {
+                return (0, true);
+            }
+            let base = cpu.bus.read32(a0 + descriptor::BASE).wrapping_add(a1);
+            (st.open_window(cpu, bytes, a0, base, a2), true)
+        }
+
+        // ---- stdio streams ------------------------------------------------
+        s::WFOPEN => {
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            let mode = read_utf16(cpu, a1, 8);
+            match Stream::open(&path, &mode, st.next_stream) {
+                Some(stream) => {
+                    st.next_stream += 1;
+                    let handle = stream.handle;
+                    st.streams.push(stream);
+                    st.last_error = OS_ERR_OK;
+                    (handle, true)
+                }
+                None => {
+                    st.last_error = OS_ERR_FILE_NOT_FOUND;
+                    (0, true)
+                }
+            }
+        }
+        // fread/fwrite(ptr, size, count, stream) → whole items transferred.
+        s::FREAD | s::FWRITE => {
+            let Some(f) = st.streams.iter_mut().find(|f| f.handle == a3) else {
+                return (0, true);
+            };
+            let off = a0.wrapping_sub(cpu.bus.base) as usize;
+            let len = (a1 as usize).saturating_mul(a2 as usize);
+            let Some(guest) = cpu.bus.ram.get_mut(off..off.saturating_add(len)) else {
+                return (0, true);
+            };
+            let done = if number == s::FREAD { f.read(guest) } else { f.write(guest) };
+            (done.checked_div(a1 as usize).unwrap_or(0) as u32, true)
+        }
+        s::FSEEK => {
+            let moved = st.streams.iter_mut().find(|f| f.handle == a0).and_then(|f| f.seek(a1 as i32, a2));
+            (if moved.is_some() { 0 } else { u32::MAX }, true)
+        }
+        s::FTELL => {
+            (st.streams.iter().find(|f| f.handle == a0).map_or(u32::MAX, |f| f.pos as u32), true)
+        }
+        s::FCLOSE => {
+            let held = st.streams.len();
+            st.streams.retain(|f| f.handle != a0);
+            (if st.streams.len() < held { 0 } else { u32::MAX }, true)
+        }
+        // Writes reach the VFS at once; there is nothing to flush.
+        s::FFLUSHALL => (0, true),
+        s::WREMOVE => {
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            (with_vfs(false, |vfs| vfs.remove(&path)) as u32, true)
+        }
+        s::WRENAME => {
+            let from = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            let to = read_utf16(cpu, a1, DOS_PATHNAME_MAX);
+            (if with_vfs(false, |vfs| vfs.rename(&from, &to)) { 0 } else { u32::MAX }, true)
+        }
+        s::WRMDIR => {
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            (if with_vfs(false, |vfs| vfs.rmdir(&path)) { 0 } else { u32::MAX }, true)
+        }
+        // The firmware only ever uses absolute paths, so there is no current
+        // directory to track; the answer is whether the target exists.
+        s::WCHDIR => {
+            let path = read_utf16(cpu, a0, DOS_PATHNAME_MAX);
+            (if with_vfs(false, |vfs| vfs.is_dir(&path)) { 0 } else { u32::MAX }, true)
+        }
+        s::GET_PROFILE_STRING => {
+            // (section, key, default, out, size, file) → characters copied.
+            let section = read_cstr(cpu, a0, 64);
+            let key = read_cstr(cpu, a1, 64);
+            let size = arg(cpu, sp, 4) as usize;
+            let file = arg(cpu, sp, 5);
+            let file = read_cstr(cpu, file, DOS_PATHNAME_MAX);
+            let value = with_vfs(None, |vfs| {
+                ini_get(&String::from_utf8_lossy(vfs.file(&file)?), &section, &key)
+            });
+            let mut value = match value {
+                Some(value) => value,
+                None => read_cstr(cpu, a2, 1024),
+            };
+            value.truncate(size.saturating_sub(1));
+            if a3 == 0 || size == 0 {
+                return (0, true);
+            }
+            write_cstr(cpu, a3, &value, size);
+            (value.len() as u32, true)
+        }
+        s::WRITE_PROFILE_STRING => {
+            // (section, key, value, file); a NULL value deletes the key.
+            let section = read_cstr(cpu, a0, 64);
+            let key = read_cstr(cpu, a1, 64);
+            let value = (a2 != 0).then(|| read_cstr(cpu, a2, 1024));
+            let file = read_cstr(cpu, a3, DOS_PATHNAME_MAX);
+            let written = !section.is_empty()
+                && !key.is_empty()
+                && with_vfs(false, |vfs| {
+                    let old = vfs.file(&file).map(|b| String::from_utf8_lossy(b).into_owned());
+                    let new = ini_set(&old.unwrap_or_default(), &section, &key, value.as_deref());
+                    if !vfs.create(&file) {
+                        return false;
+                    }
+                    vfs.file_mut(&file).map(|b| *b = new.into_bytes()).is_some()
+                });
+            (written as u32, true)
+        }
+
+        // ---- power --------------------------------------------------------
+        // The machine is off until the user touches it: the caller sleeps until
+        // input is queued, which its resumed event thread then reads.
+        s::SYS_POWER_OFF => {
+            if INPUT_QUEUE.with(|q| q.borrow().is_empty()) {
+                cpu.wait.park(0, crate::sched::FOREVER);
+            }
+            (0, true)
+        }
+        s::SET_AUTO_POWER_OFF | s::SET_SYSTEM_VARIABLE | s::BATTERY_LOW_CHECK => (0, true),
         s::READ_FILE => {
             // _ReadFile(stream, ptr, size) — refs/primeshim/src/filesystem.c:1586:
             // copy from the current position, advance it, answer the bytes
@@ -4030,17 +4393,19 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             if a1 == 0 {
                 return (0, true); // the reference refuses a NULL buffer
             }
-            let n = match st.open_files.iter_mut().find(|f| f.handle == a0) {
-                Some(f) => {
-                    let n = (a2 as usize).min(f.bytes.len().saturating_sub(f.pos));
-                    for i in 0..n {
-                        cpu.bus.write8(a1 + i as u32, f.bytes[f.pos + i] as u32);
-                    }
-                    f.pos += n;
-                    n
-                }
-                None => 0,
+            let Some(bytes) = st.file_bytes(a0) else {
+                return (0, true);
             };
+            let pos = cpu.bus.read32(a0 + descriptor::POS);
+            let want = a2.min(cpu.bus.read32(a0 + descriptor::LEN).saturating_sub(pos));
+            let start = cpu.bus.read32(a0 + descriptor::BASE).wrapping_add(pos) as usize;
+            // The window is guest-writable, so it may point past the file.
+            let rest = bytes.get(start..).unwrap_or_default();
+            let n = rest.len().min(want as usize);
+            for (addr, byte) in (a1..).zip(&rest[..n]) {
+                cpu.bus.write8(addr, *byte as u32);
+            }
+            cpu.bus.write32(a0 + descriptor::POS, pos + n as u32);
             (n as u32, true)
         }
         s::CREATE_FILE => {
@@ -4071,22 +4436,13 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                 st.last_error = OS_ERR_OK;
                 return (handle, true);
             }
-            let key = normalise_path(&path);
-            if let Some(open) = st.open_files.iter().find(|f| f.path == key) {
-                st.last_error = OS_ERR_OK;
-                return (open.handle, true);
-            }
-            let bytes = WORKSPACE
-                .with(|cell| cell.borrow().as_ref().and_then(|vfs| vfs.resolve(&path)));
-            let Some(bytes) = bytes else {
+            let Some(bytes) = with_vfs(None, |vfs| vfs.resolve(&path)) else {
                 st.last_error = OS_ERR_FILE_NOT_FOUND;
                 return (0, true);
             };
-            let handle = st.next_open_handle;
-            st.next_open_handle += 1;
-            st.open_files.push(OpenFile { handle, path: key, bytes, pos: 0 });
+            let len = bytes.len() as u32;
             st.last_error = OS_ERR_OK;
-            (handle, true)
+            (st.open_window(cpu, bytes.into(), 0, 0, len), true)
         }
         s::DEVICE_IO_CONTROL => {
             // SDKLIB_DeviceIoControl(handle, request, input, input_size,
@@ -4151,13 +4507,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
             // (primeu2 keeps its file entries in the same table,
             // refs/primeu2/PrimU/svc_devices.cpp:1185-1191); this layer's
             // `_CloseFile` arm keeps the same 1/0 answers.
-            match st.open_files.iter().position(|f| f.handle == a0) {
-                Some(pos) => {
-                    st.open_files.remove(pos);
-                    (1, true)
-                }
-                None => (0, true),
-            }
+            (st.close_file(a0) as u32, true)
         }
 
         // ---- directory enumeration over the attached workspace -----------
@@ -4309,26 +4659,26 @@ pub fn state(number: u32) -> ServiceState {
         s::OS_GET_THREAD_PRIORITY => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:171" },
         s::OS_SUSPEND_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:205 (flags at +0x20, true/false)" },
         s::OS_RESUME_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:225" },
-        s::OS_WAKEUP_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:245 (nothing blocks in a serial core, so the wake-up always succeeds)" },
-        s::OS_EXIT_THREAD => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:155 (no scheduler to unwind; the exit path continues on the current stack)" },
-        s::OS_SLEEP => Invented { reference: "refs/primeshim/src/system_shim.c:272 (serial HLE: idle time advances the virtual clock, never the host's nanosleep)" },
+        s::OS_WAKEUP_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:245 (ends the thread's sleep early)" },
+        s::OS_EXIT_THREAD => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:155 (the scheduler retires the calling thread)" },
+        s::OS_SLEEP => Ported { reference: "refs/primeshim/src/system_shim.c:272 (blocks the calling guest thread in virtual time)" },
 
         // ---- semaphores
         s::OS_CREATE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:305 (descriptor, magic 0x200, counter at +0x08)" },
-        s::OS_WAIT_SEMAPHORE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:328 (wait_result_t ported; a serial core cannot block, so a zero counter answers WAIT_TIMEOUT at once)" },
+        s::OS_WAIT_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:328 (blocks up to the timeout; wait_result_t)" },
         s::OS_RELEASE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:343" },
         s::OS_CLOSE_SEMAPHORE => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:358" },
 
         // ---- events
         s::OS_CREATE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:382 (descriptor, magic 0x201, flag +0x04, latch +0x08)" },
-        s::OS_WAIT_EVENT => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:407 (auto-reset and wait_result_t ported; an unset event answers WAIT_TIMEOUT at once)" },
+        s::OS_WAIT_EVENT => Ported { reference: "refs/primeshim/src/system_shim.c:555-624 (blocks up to the timeout, auto-reset unless latched; wait_result_t)" },
         s::OS_SET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:433" },
         s::OS_RESET_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:452" },
         s::OS_CLOSE_EVENT => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:471" },
 
         // ---- critical sections
         s::OS_INIT_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:493 (magic 0x202, count at +0x08)" },
-        s::OS_ENTER_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:519 (count at +0x08; a serial core has no host lock to take)" },
+        s::OS_ENTER_CRITICAL => Ported { reference: "refs/primeshim/src/system_shim.c:202-226 (recursive for the owner, blocks other threads)" },
         s::OS_LEAVE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:539" },
         s::OS_DELETE_CRITICAL => Ported { reference: "refs/primeu2/PrimU/svc_thread.cpp:559 (no host object to free; the arena has no free list)" },
 
@@ -4344,8 +4694,29 @@ pub fn state(number: u32) -> ServiceState {
         s::OS_GET_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:709" },
         s::OS_CLOSE_MSGQUE => Invented { reference: "refs/primeu2/PrimU/svc_thread.cpp:729" },
 
-        // ---- input events (packet bytes match the references; scheduler blocking is pending P5)
-        s::GET_EVENT => Invented { reference: "refs/primeshim/src/system_shim.c:697-771 and refs/primeu2/PrimU/svc_system.cpp:585-635 (124-byte ui_event_prime_s packets and event type values are implemented; empty-queue blocking/wakeup is pending the coroutine scheduler)" },
+        // ---- files, profiles, power
+        s::SET_AUTO_POWER_OFF => Ported { reference: "refs/primeshim/src/syscall_stubs.c (weak return 0)" },
+        s::SYS_POWER_OFF => Ported { reference: "refs/primeshim/src/system_shim.c:821 (suspends until woken; input is the only wake source here)" },
+        s::BATTERY_LOW_CHECK => Ported { reference: "refs/primeshim/src/syscall_stubs.c (weak return 0: battery fine)" },
+        s::SET_SYSTEM_VARIABLE => Ported { reference: "refs/primeshim/src/syscall_stubs.c:82 (weak return 0)" },
+        s::FCLOSE => Ported { reference: "refs/primeshim/src/filesystem.c:1168" },
+        s::FFLUSHALL => Ported { reference: "refs/primeshim/src/syscall_stubs.c (return 0; writes are immediate)" },
+        s::FSEEK => Ported { reference: "refs/primeshim/src/filesystem.c:1138" },
+        s::FTELL => Ported { reference: "refs/primeshim/src/filesystem.c:1158" },
+        s::FREAD => Ported { reference: "refs/primeshim/src/filesystem.c:1122" },
+        s::FWRITE => Ported { reference: "refs/primeshim/src/filesystem.c:1130" },
+        s::GET_PROFILE_STRING => Ported { reference: "refs/primeshim/src/filesystem.c:166" },
+        s::WRITE_PROFILE_STRING => Ported { reference: "refs/primeshim/src/filesystem.c:240" },
+        s::WFOPEN => Ported { reference: "refs/primeshim/src/filesystem.c:1102" },
+        s::WREMOVE => Ported { reference: "refs/primeshim/src/filesystem.c:1036 (true on success)" },
+        s::WRENAME => Derived { evidence: "firmware/armfir-2025-15270.elf@0x30698dc0 (the caller maps 0 to success)" },
+        s::WRMDIR => Ported { reference: "refs/primeshim/src/filesystem.c:1015" },
+        s::WCHDIR => Ported { reference: "refs/primeshim/src/filesystem.c:999" },
+
+        // ---- input events
+        s::GET_EVENT => Ported { reference: "refs/primeshim/src/system_shim.c:697-771 (124-byte ui_event_prime_s; blocks until input or the 1 Hz INDICATOR_TIMER heartbeat, in virtual time)" },
+        s::SET_EVENT_TYPE => Ported { reference: "refs/primeu2/PrimU/svc_system.cpp:638 (exchange the mask, return the old one)" },
+        s::GET_EVENT_TYPE => Ported { reference: "refs/primeu2/PrimU/svc_system.cpp:642" },
 
         // ---- interrupts
         s::INTERRUPT_INITIALIZE => Ported { reference: "refs/primeshim/src/timer.c:162-175 (stores the callback fn and sets g_irq_enabled = true; we gate the mask to TIMER_IRQ — the reference has exactly one irq)" },
@@ -4419,7 +4790,7 @@ pub fn state(number: u32) -> ServiceState {
         s::GET_MASTER_ID_INFO => Invented { reference: "refs/primeshim/src/system_shim.c:792 (the 172-byte shape — version +0x28, serial string +0x3a, u16 1s at +0x6e/+0x70, return 0; the same offsets in refs/primeu2/PrimU/svc_devices.cpp:74 — but both references hardcode a fabricated serial, so ours is the feed's, written as its decimal string)" },
 
         // ---- path queries
-        s::GET_CURRENT_PATH_A => Invented { reference: "refs/primeshim/src/system_shim.c:31 (the reference answers \\\\.\\ARMFIR.ROM; we answer the settings' current_path — A:\\ by default — so the DOS paths resolve)" },
+        s::GET_CURRENT_PATH_A => Ported { reference: "refs/primeshim/src/system_shim.c:30" },
 
         // ---- drive state: the attached workspace's measurement
         s::FS_GET_DISK_ROOM_STATE => Invented { reference: "refs/primeshim/src/system_shim.c:862 (the u32 lands at info+52 and the call returns 0; the reference reports the host's statvfs free bytes and primeu2 answers 0xffff_ffff — refs/primeu2/PrimU/svc_system.cpp:1987 — neither is reproducible, so the answer is the attached tree's measured free space, 0 with no tree)" },
@@ -4443,6 +4814,9 @@ pub fn state(number: u32) -> ServiceState {
         s::FIND_CLOSE => Ported { reference: "refs/primeshim/src/filesystem.c:1047-1064 (frees the slot the context's opaque word names, memsets the 0x28-byte context, returns 0; -1 only for a NULL ctx) and refs/primeu2/PrimU/svc_filesystem.cpp:803-808 with :745-766 (closes by the same word, zeroes the context's pointer words, returns 0; -1 for a NULL ctx; an unknown id is a no-op 0 in both)" },
         s::OPEN_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1450 (_OpenFile opens the real file and sizes it; the attached workspace VFS is the byte source, and the byte-less built-in table serves only when no workspace is attached)" },
         s::CLOSE_FILE => Invented { reference: "refs/primeshim/src/filesystem.c:1548 (the reference fcloses and returns 0; we drop the handle and answer 1)" },
+        s::FSEEK_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1561" },
+        s::FILE_SIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1502" },
+        s::OPEN_SUB_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1512" },
         s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
         s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1173 (_filesize answers the open file's size; workspace-backed entries carry the file's real length, built-in entries 0)" },
         s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; the \\\\?\\ kernel devices — ARCH/BACK/BAT/FACTORY/USB, classified as primeu2 does (refs/primeu2/PrimU/svc_devices.cpp:198-242) — answer a device handle minted from primeu2's 0xDEEF0000 domain (RegisterHandle :361-370, the counter initialised at :159) before the workspace lookup) and the regular path opens the workspace VFS's file as primeu2's CreateFile does (svc_devices.cpp:392) — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention" },

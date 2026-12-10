@@ -1,6 +1,6 @@
 // Shared machine flow for the HP Prime demo.
 //
-// No DOM and no Node-only APIs live here: index.html and verify.mjs both drive
+// No DOM and no Node-only APIs live here: the pages and the node checks drive
 // the emulator through this module, so the headless check exercises the same
 // boot/run/framebuffer/scan path the page does.
 //
@@ -13,7 +13,11 @@
 //   prime_set_lenient(on)              skip undecodable Thumb-2 words
 //   prime_fb_blit(addr, fmt, stride, w, h) -> RGBA in wasm memory
 //   prime_fb_version()                 bumps only when pixels changed
-//   prime_key_down/up(code)            8x8 matrix, captured not delivered
+//   prime_key_down/up(code)            8x8 matrix of the lab page, not delivered
+//   prime_send_key / prime_send_touch  real input, see calculator-runtime.js
+//   prime_disk_*                       the calculator's drives
+//   prime_set_steps_per_tick(n)        emulated CPU speed
+//   prime_run_fast / prime_jit_*       see Translator
 //   prime_scan_snapshot/changed/candidates  RAM-change probe
 
 import { decodeInstruction } from './disasm.js';
@@ -78,16 +82,41 @@ export class PrimeMachine {
     return this._heap;
   }
 
+  /** Call `fn(ptr, len)` with a temporary copy of `bytes` in wasm memory. */
+  staged(bytes, fn) {
+    const ptr = this.ex.prime_alloc(bytes.length);
+    if (!ptr) throw new Error('prime_alloc returned null (out of wasm memory?)');
+    this.heap().set(bytes, ptr);
+    const rc = fn(ptr, bytes.length);
+    this.ex.prime_dealloc(ptr, bytes.length);
+    return rc;
+  }
+
+  // ------------------------------------------------------------ disks
+
+  /** Attach the disk archive made by `prime-run --pack-disk`. */
+  attachDisk(archive) {
+    if (this.staged(archive, this.ex.prime_disk_attach) !== 0) throw new Error('not a disk archive');
+  }
+
+  /** Put back a drive saved by `saveDisk`; false when the archive is damaged. */
+  restoreDisk(archive) {
+    return archive.length > 0 && this.staged(archive, this.ex.prime_disk_restore) === 0;
+  }
+
+  /** The user's drive (C:) as an archive. */
+  saveDisk() {
+    const len = this.ex.prime_disk_save();
+    const ptr = this.ex.prime_disk_ptr();
+    return this.heap().slice(ptr, ptr + len);
+  }
+
   /**
    * Copy firmware bytes into wasm memory and boot.
    * Accepts the PrimeShim ELF and the update image.
    */
   loadImage(bytes, name = 'firmware') {
-    const ptr = this.ex.prime_alloc(bytes.length);
-    if (!ptr) throw new Error('prime_alloc returned null (out of wasm memory?)');
-    this.heap().set(bytes, ptr);
-    const rc = this.ex.prime_load(ptr, bytes.length);
-    this.ex.prime_dealloc(ptr, bytes.length);
+    const rc = this.staged(bytes, this.ex.prime_load);
     if (rc !== 0) throw new Error(`prime_load rejected ${name} (rc=${rc})`);
     this.image = bytes;
     this.imageName = name;
@@ -395,6 +424,66 @@ export class PrimeMachine {
     const changedBytes = this.scanChangedBytes();
     const candidates = this.scanCandidates({ windowBytes, stepBytes, max });
     return { blocks, chunks: taken, live, changedBytes, candidates, ...this.stats() };
+  }
+}
+
+/**
+ * Compiles the firmware code the core translated to wasm (prime-core's jit.rs).
+ * Create one after each `loadImage`; only `prime_run_fast` uses the result.
+ */
+export class Translator {
+  constructor(machine) {
+    this.machine = machine;
+    this.table = machine.ex.__indirect_function_table;
+    /** First table index for translated code; a later machine reuses it. */
+    machine.tableStart ??= this.table.length;
+    machine.ex.prime_jit_enable(machine.tableStart);
+    /** Bytes of wasm compiled so far. */
+    this.bytes = 0;
+    this.compiling = false;
+    this.stopped = false;
+  }
+
+  /** Call before loading another machine: its table indices get reused. */
+  stop() {
+    this.stopped = true;
+  }
+
+  /** The next module, or null; makes room for it in the table. */
+  next() {
+    const { ex } = this.machine;
+    const len = ex.prime_jit_build();
+    if (!len) return null;
+    const missing = ex.prime_jit_table_end() - this.table.length;
+    if (missing > 0) this.table.grow(missing + 256);
+    this.bytes += len;
+    const ptr = ex.prime_jit_ptr();
+    return this.machine.heap().slice(ptr, ptr + len);
+  }
+
+  /** Compile what is waiting in the background, one module at a time. */
+  poll() {
+    if (this.compiling || this.stopped) return;
+    const bytes = this.next();
+    if (!bytes) return;
+    this.compiling = true;
+    WebAssembly.compile(bytes).then((module) => {
+      if (!this.stopped) this.install(module);
+    }).catch((error) => {
+      // Not fatal: the core keeps interpreting what it never gets.
+      console.warn('Translated code was refused:', error);
+      this.stopped = true;
+    }).finally(() => { this.compiling = false; });
+  }
+
+  install(module) {
+    new WebAssembly.Instance(module, { e: { m: this.machine.ex.memory, t: this.table } });
+    this.machine.ex.prime_jit_install();
+  }
+
+  /** Compile everything that is waiting, blocking. */
+  compileNow() {
+    for (let bytes = this.next(); bytes; bytes = this.next()) this.install(new WebAssembly.Module(bytes));
   }
 }
 

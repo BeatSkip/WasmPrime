@@ -107,17 +107,13 @@ fn the_master_id_block_matches_the_reference_shape_and_the_feed_serial() {
 }
 
 #[test]
-fn the_current_path_answer_follows_the_settings() {
+fn the_current_path_is_the_running_program() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // The default feed pins A:\ — the answer the service layer always gave.
+    // Anything not starting with `\\.\` and the firmware never opens its
+    // resource container: no fonts, no strings (armfir@0x3061530c).
     let mut soc = boot_with_feed(&Feed::default_for_boot());
     let ret = call(&mut soc, GET_CURRENT_PATH_A, [0, 0, 0, 0]);
-    assert_eq!(read_cstr(&soc, ret, 8), "A:\\");
-    // Settings pushed mid-boot are honoured too: the guest copy is cached per
-    // content, so the arm cannot serve the stale A:\ string.
-    svc::set_settings(svc::Settings { current_path: "C:\\", ..svc::Settings::default() });
-    let ret = call(&mut soc, GET_CURRENT_PATH_A, [0, 0, 0, 0]);
-    assert_eq!(read_cstr(&soc, ret, 8), "C:\\");
+    assert_eq!(read_cstr(&soc, ret, 32), "\\\\.\\ARMFIR.ROM");
 }
 
 #[test]

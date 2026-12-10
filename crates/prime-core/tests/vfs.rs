@@ -92,3 +92,53 @@ fn mkdir_is_one_level_and_refuses_what_is_already_there() {
     assert!(!vfs.mkdir("A:\\WINDOW\\SYSTEM\\SDKLIB.DLL"), "a file is not a directory");
     assert_eq!(vfs.dir_count(), 26, "nothing was created by the refusals");
 }
+
+#[test]
+fn files_can_be_created_renamed_and_removed_and_keep_their_spelling() {
+    let mut vfs = prime_core::vfs::Vfs::from_dir(&workspace()).unwrap();
+    let names = |vfs: &prime_core::vfs::Vfs, pattern: &str| -> Vec<String> {
+        vfs.list_named("C:\\DATA\\", pattern).into_iter().map(|(name, _)| name).collect()
+    };
+    assert_eq!(names(&vfs, "*.hpsettings"), ["calc.hpsettings", "cas.hpsettings"]);
+
+    assert!(vfs.create("C:\\DATA\\My Note.hpnote"));
+    vfs.file_mut("c:/data/my note.HPNOTE").unwrap().extend(b"hi");
+    assert_eq!(names(&vfs, "*.hpnote"), ["My Note.hpnote"]);
+    assert!(!vfs.create("C:\\NOWHERE\\x"), "the parent must exist");
+    assert!(!vfs.create("C:\\DATA"), "a directory is not a file");
+
+    assert!(vfs.rename("C:\\DATA\\My Note.hpnote", "C:\\DATA\\Other.hpnote"));
+    assert_eq!(vfs.file("C:\\DATA\\Other.hpnote").unwrap(), b"hi");
+    assert!(!vfs.rename("C:\\DATA\\Other.hpnote", "C:\\DATA\\settings"), "never overwrites");
+    assert!(vfs.remove("C:\\DATA\\Other.hpnote") && !vfs.remove("C:\\DATA\\Other.hpnote"));
+
+    // Directories move with their contents and go only when empty.
+    assert!(vfs.rename("C:\\DATA\\&Solve.hpappdir", "C:\\DATA\\Mine.hpappdir"));
+    assert!(vfs.file("C:\\DATA\\Mine.hpappdir\\&Solve.hpapp").is_some());
+    assert!(!vfs.rmdir("C:\\DATA\\Mine.hpappdir"));
+    assert!(vfs.remove("C:\\DATA\\Mine.hpappdir\\&Solve.hpapp"));
+    assert!(vfs.rmdir("C:\\DATA\\Mine.hpappdir"));
+    assert!(!vfs.rmdir("C:"), "a drive root stays");
+}
+
+#[test]
+fn an_archive_restores_the_disks_and_one_drive_can_replace_another() {
+    use prime_core::vfs::Vfs;
+    let original = Vfs::from_dir(&workspace()).unwrap();
+    let archive = original.to_archive(None);
+    let mut copy = Vfs::from_archive(&archive).unwrap();
+    assert_eq!(copy.fingerprint(), original.fingerprint());
+    assert_eq!(copy.to_archive(None), archive, "spelling survives too");
+
+    let before = copy.version();
+    assert!(copy.remove("C:\\DATA\\settings") && copy.create("C:\\DATA\\New.hpnote"));
+    assert!(copy.version() > before);
+    let drive_c = copy.to_archive(Some('c'));
+    assert!(drive_c.len() < 100_000, "drive A stays out of it");
+    let mut other = Vfs::from_dir(&workspace()).unwrap();
+    other.adopt(Vfs::from_archive(&drive_c).unwrap());
+    assert_eq!(other.fingerprint(), copy.fingerprint());
+
+    assert!(Vfs::from_archive(b"").is_none() && Vfs::from_archive(b"PRIMEDSK\x01\xff").is_none());
+    assert!(Vfs::from_archive(&archive[..archive.len() - 1]).is_none(), "truncated");
+}

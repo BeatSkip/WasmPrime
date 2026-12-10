@@ -1,0 +1,58 @@
+# Test every pull request and push; publish main at https://beatskip.github.io/WasmPrime/
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+          rustup default 1.100.0
+      - name: Test the core
+        run: cargo test --offline --release
+      - name: Build the page
+        run: bash tools/build-web.sh
+      - name: Check the page
+        run: |
+          node web/verify.mjs
+          node web/page-check.mjs
+          node web/jit-check.mjs
+          node web/calculator-check.mjs
+      - name: Assemble the site
+        run: bash tools/build-site.sh _site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

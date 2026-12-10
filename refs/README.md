@@ -1,15 +1,11 @@
 # Reference implementations
 
-Two projects are cloned here because they are the evidence for the firmware ABI
-this emulator reimplements. They are **not** part of the build, they are ignored by
-git, and they are pinned by commit so anyone can restore them:
+Two projects are here because they are the evidence for the firmware ABI this
+emulator reimplements. They are **not** part of the build. They are git submodules,
+pinned by commit:
 
 ```sh
-git clone https://github.com/Natsuki-Min/PrimeShim refs/primeshim
-git -C refs/primeshim checkout c4e8f33
-
-git clone https://github.com/telecomadm1145/PrimeU2 refs/primeu2
-git -C refs/primeu2 checkout d20acad
+git submodule update --init
 ```
 
 | checkout | pinned | what it is, and why it is here |

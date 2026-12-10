@@ -100,6 +100,27 @@ pub fn ram_for(image: &[u8], ram_bytes: usize) -> Result<Vec<u8>, LoadError> {
 pub struct ElfImage {
     pub entry: u32,
     pub segments: Vec<(u32, Vec<u8>)>,
+    /// Address range of the executable, not writable section; empty when the
+    /// image has no section headers.
+    pub code: std::ops::Range<u32>,
+}
+
+/// The largest allocated section that is executable and not writable.
+fn code_section(image: &[u8]) -> std::ops::Range<u32> {
+    const WRITE: u32 = 1;
+    const ALLOC: u32 = 2;
+    const EXEC: u32 = 4;
+    let u16_at = |o: usize| u16::from_le_bytes([image[o], image[o + 1]]) as usize;
+    let word = |o: usize| image.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let table = word(32).unwrap_or(0) as usize;
+    let (size, count) = (u16_at(46), u16_at(48));
+    let section = |i: usize| {
+        let at = table.checked_add(i * size)?;
+        at.checked_add(40).filter(|end| *end <= image.len())?;
+        let (flags, start, len) = (word(at + 8)?, word(at + 12)?, word(at + 20)?);
+        (flags & (WRITE | ALLOC | EXEC) == ALLOC | EXEC).then(|| start..start.saturating_add(len))
+    };
+    (0..count).filter_map(section).max_by_key(|r| r.len()).unwrap_or(0..0)
 }
 
 pub fn is_elf(image: &[u8]) -> bool {
@@ -137,5 +158,5 @@ pub fn parse_elf(image: &[u8]) -> Result<ElfImage, LoadError> {
         }
         segments.push((vaddr, image[offset..offset + filesz].to_vec()));
     }
-    Ok(ElfImage { entry, segments })
+    Ok(ElfImage { entry, segments, code: code_section(image) })
 }
