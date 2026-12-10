@@ -52,7 +52,7 @@ struct Bank {
 /// travel with the active thread when the scheduler switches contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuContext {
-    r: [u32; 16],
+    pub(crate) r: [u32; 16],
     cpsr: u32,
     banks: [Bank; 6],
     itstate: u8,
@@ -81,6 +81,8 @@ pub struct Cpu {
     pub svc_heap: u32,
     /// Blocking-service handshake with the guest-thread scheduler.
     pub wait: crate::sched::WaitPort,
+    /// The USB device port; unplugged after a reset.
+    pub usb: crate::usb::Usb,
     /// Exploratory mode: treat undecoded Thumb-2 words as no-ops and record
     /// them, so the trace shows how much of the wall is decode vs. semantics.
     pub lenient: bool,
@@ -135,6 +137,7 @@ impl Cpu {
             svc_calls: Vec::new(),
             svc_heap: 0,
             wait: Default::default(),
+            usb: Default::default(),
             lenient: false,
             skipped: Vec::new(),
             jit: None,

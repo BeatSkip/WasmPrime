@@ -624,6 +624,8 @@ impl Soc {
             return;
         }
         self.timer_pending -= 1;
+        self.cpu.usb.on_timer();
+        self.deliver_usb();
         if crate::svc::timer_enabled() && crate::svc::critical_depth() == 0 {
             if let Some(handler) = crate::svc::timer_handler() {
                 self.callback_frames.push(CallbackFrame { r: self.cpu.r, cpsr: self.cpu.cpsr });
@@ -649,6 +651,32 @@ impl Soc {
         }
     }
 
+    // ---- USB ---------------------------------------------------------------
+
+    /// Queue one USB report for the firmware; see [`crate::usb::Usb::host_send`].
+    pub fn usb_send(&mut self, report: &[u8]) -> bool {
+        self.cpu.usb.host_send(report) && {
+            self.deliver_usb();
+            true
+        }
+    }
+
+    /// Hand the next USB report to the firmware's callback, on a thread of its
+    /// own. One at a time, in order: the end of that thread delivers the next.
+    fn deliver_usb(&mut self) {
+        if self.cpu.usb.thread.is_some() {
+            return;
+        }
+        let Some(report) = self.cpu.usb.take_rx() else { return };
+        let buffer = self.cpu.usb.buffer;
+        for (addr, byte) in (buffer..).zip(report) {
+            self.cpu.bus.write8(addr, byte as u32);
+        }
+        let callback = self.cpu.usb.callback;
+        self.cpu.usb.thread =
+            self.sched.spawn_host(&self.cpu, callback, (buffer, report.len() as u32));
+    }
+
     // ---- stepping -----------------------------------------------------------
 
     /// Execute one instruction, modelling the BESTA syscall-gate return and
@@ -667,6 +695,10 @@ impl Soc {
         if !in_callback {
             if self.cpu.r[15] == crate::sched::THREAD_RETURN {
                 self.sched.exit_current();
+                if self.cpu.usb.thread == Some(self.sched.current_id()) {
+                    self.cpu.usb.thread = None;
+                    self.deliver_usb();
+                }
             }
             self.idle = !self.sched.dispatch(&mut self.cpu);
             if self.idle {

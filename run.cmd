@@ -25,6 +25,7 @@ if /i "%~1"=="--check" (
   node web\page-check.mjs || goto :failed
   node web\jit-check.mjs || goto :failed
   node web\calculator-check.mjs || goto :failed
+  node web\usb-check.mjs || goto :failed
   exit /b 0
 )
 node tools\serve.mjs --open

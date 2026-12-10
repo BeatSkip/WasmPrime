@@ -49,6 +49,17 @@
   #debug p { margin: 12px 0 0; color: var(--dim); font-size: 13px; }
   #debug a { color: inherit; }
   #debug label { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+
+  /* Inside another page (embed.js): fill the frame and let its background through. */
+  [data-embed] { color-scheme: dark; }
+  [data-embed][data-theme=light] { color-scheme: light; --panel: #fff; --line: #d5dce4; --fg: #1c2733; --dim: #5b6875; }
+  [data-embed] body { background: none; font-size: 12px; }
+  [data-embed] main { padding: 12px; gap: 12px; }
+  [data-embed] #calc { height: max(360px, min(797px, 100dvh - 64px, (100vw - 24px) * 797 / 381)); }
+  [data-embed] #message { color: #e6e9ed; }
+  [data-embed] #message.bad { color: var(--bad); }
+  [data-embed] .bar button, [data-embed] select { padding: 4px 10px; }
+  [data-embed] footer, [data-embed] #debug p:last-child { display: none; }
 </style>
 </head>
 <body>

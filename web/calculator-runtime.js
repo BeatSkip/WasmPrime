@@ -37,6 +37,9 @@ export const KEYCODES = [
 
 export const TOUCH = { begin: 0, move: 1, end: 2 };
 
+/** Bytes in a USB report, both ways. */
+export const USB_REPORT = 64;
+
 export class Calculator {
   /** `now` is the host clock in milliseconds. */
   constructor(machine, firmware, now = () => performance.now()) {
@@ -48,11 +51,14 @@ export class Calculator {
     /** What the host turned out to manage, in MIPS; 0 until measured. */
     this.hostMips = 0;
     this.translator = null;
+    /** Who is on the other end of the USB cable; see `plug`. */
+    this.usb = null;
     this.restart();
   }
 
   /** Reset the calculator. The disks stay. */
   restart() {
+    this.unplugged('The calculator was restarted.');
     this.translator?.stop();
     this.machine.loadImage(this.firmware, 'armfir.elf');
     this.translator = new Translator(this.machine);
@@ -120,12 +126,60 @@ export class Calculator {
     }
   }
 
+  /**
+   * Plug in a USB cable. `onReport(bytes)` gets every report the firmware
+   * sends, `onReady()` is called once it listens, `onClose(reason)` when the
+   * connection ends without `unplug`.
+   */
+  plug({ onReport, onReady = () => {}, onClose = () => {} }) {
+    this.unplugged('Another connection took over.');
+    this.usb = { onReport, onReady, onClose, ready: false, outgoing: [] };
+    // Always a fresh connection for the firmware, also after a takeover.
+    this.pending.push(['usb', 0], ['usb', 1]);
+  }
+
+  unplug() {
+    if (!this.usb) return;
+    this.usb = null;
+    this.pending.push(['usb', 0]);
+  }
+
+  unplugged(reason) {
+    const { usb } = this;
+    this.usb = null;
+    usb?.onClose(reason);
+  }
+
+  /** Send one report to the firmware, in order, as soon as it can take it. */
+  sendReport(report) {
+    if (!(report.length > 0 && report.length <= USB_REPORT)) throw new Error('a USB report has 1 to 64 bytes');
+    this.usb?.outgoing.push(report);
+  }
+
+  /** Move USB reports in both directions. */
+  exchange() {
+    const { machine, usb } = this;
+    if (!usb) return;
+    const state = machine.ex.prime_usb_state();
+    // Not before the plug-in queued by `plug` was delivered.
+    if (this.pending.some(([kind]) => kind === 'usb') || state === 0) return;
+    if (state === 2 && !usb.ready) {
+      usb.ready = true;
+      usb.onReady();
+    }
+    let sent = 0;
+    while (sent < usb.outgoing.length && machine.usbSend(usb.outgoing[sent])) sent += 1;
+    usb.outgoing.splice(0, sent);
+    for (let report = machine.usbReceive(); report && this.usb === usb; report = machine.usbReceive()) usb.onReport(report);
+  }
+
   /** Hand over what fits in the firmware's queue; the rest waits its turn. */
   deliver() {
     const { ex } = this.machine;
     while (this.pending.length) {
       const [kind, a, b, c] = this.pending[0];
-      const taken = kind === 'key' ? ex.prime_send_key(a, b ? 1 : 0) : ex.prime_send_touch(a, b, c);
+      const taken = kind === 'key' ? ex.prime_send_key(a, b ? 1 : 0)
+        : kind === 'usb' ? ex.prime_usb_plug(a) : ex.prime_send_touch(a, b, c);
       if (!taken) return;
       this.pending.shift();
     }
@@ -134,7 +188,11 @@ export class Calculator {
   /** Run `ms` of the calculator's time. */
   advance(ms) {
     this.deliver();
-    if (this.machine.ex.prime_run_fast(Math.round(ms * this.stepsPerMs)) !== 0) this.alive = false;
+    if (this.machine.ex.prime_run_fast(Math.round(ms * this.stepsPerMs)) !== 0) {
+      this.alive = false;
+      this.unplugged('The calculator crashed.');
+    }
+    this.exchange();
     return this.alive;
   }
 

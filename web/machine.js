@@ -16,6 +16,7 @@
 //   prime_key_down/up(code)            8x8 matrix of the lab page, not delivered
 //   prime_send_key / prime_send_touch  real input, see calculator-runtime.js
 //   prime_disk_*                       the calculator's drives
+//   prime_usb_*                        the USB port, see calculator-runtime.js
 //   prime_set_steps_per_tick(n)        emulated CPU speed
 //   prime_run_fast / prime_jit_*       see Translator
 //   prime_scan_snapshot/changed/candidates  RAM-change probe
@@ -109,6 +110,21 @@ export class PrimeMachine {
     const len = this.ex.prime_disk_save();
     const ptr = this.ex.prime_disk_ptr();
     return this.heap().slice(ptr, ptr + len);
+  }
+
+  // ------------------------------------------------------------ USB
+
+  /** Send one report of at most 64 bytes; false when the queue is full. */
+  usbSend(report) {
+    this.heap().set(report, this.ex.prime_usb_ptr());
+    return this.ex.prime_usb_send(report.length) === 1;
+  }
+
+  /** The next report from the calculator, or null. */
+  usbReceive() {
+    const len = this.ex.prime_usb_receive();
+    const ptr = this.ex.prime_usb_ptr();
+    return len ? this.heap().slice(ptr, ptr + len) : null;
   }
 
   /**

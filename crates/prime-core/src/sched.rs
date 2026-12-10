@@ -291,6 +291,15 @@ impl Scheduler {
         }
     }
 
+    /// Start a thread that the host owns: no guest handle refers to it. It calls
+    /// `entry(a, b)` and ends. Returns its id, or `None` without stack space.
+    pub fn spawn_host(&mut self, cpu: &Cpu, entry: u32, (a, b): (u32, u32)) -> Option<u32> {
+        let (slot, low, top) = self.take_stack(DEFAULT_STACK_BYTES)?;
+        let mut context = cpu.new_thread_context(entry, a, top, THREAD_RETURN);
+        context.r[1] = b;
+        Some(self.insert(slot, 0, 8, context, false, (low, top)))
+    }
+
     fn with(&mut self, handle: u32, f: impl FnOnce(&mut GuestThread)) {
         if handle != 0 {
             if let Some(t) = self.threads.iter_mut().find(|t| t.handle == handle && !t.terminated) {
@@ -307,46 +316,62 @@ impl Scheduler {
         let requested = cpu.bus.read32(handle + 0x24);
         let size = if requested == 0 { DEFAULT_STACK_BYTES } else { requested };
         let size = size.max(0x2000).saturating_add(7) & !7;
+        let Some((slot, low, top)) = self.take_stack(size) else { return false };
+        let context = cpu.new_thread_context(entry, argument, top, THREAD_RETURN);
+        self.insert(slot, handle, priority, context, suspended, (low, top));
+        // The creator stores the handle right after the call returns; a fresh
+        // slice guarantees the child cannot run before that store.
+        self.slice = SLICE_STEPS;
+        true
+    }
+
+    /// Stack of at least `size` bytes: the slot to reuse, if any, and its range.
+    fn take_stack(&mut self, size: u32) -> Option<(Option<usize>, u32, u32)> {
         // A finished thread's slot is reused when its stack fits; otherwise the
         // stack comes off the top of what is left of the region.
         let current = self.current;
         let reuse = self.threads.iter().enumerate().position(|(i, t)| {
             i != current && i != 0 && t.terminated && t.stack_top - t.stack_low >= size
         });
-        let (low, top) = match reuse {
-            Some(i) => (self.threads[i].stack_low, self.threads[i].stack_top),
-            None => match self.stack_cursor.checked_sub(size) {
-                Some(low) if low >= self.stack_floor => {
-                    let top = self.stack_cursor;
-                    self.stack_cursor = low.saturating_sub(STACK_GAP);
-                    (low, top)
-                }
-                _ => return false,
-            },
-        };
+        if let Some(i) = reuse {
+            return Some((reuse, self.threads[i].stack_low, self.threads[i].stack_top));
+        }
+        let top = self.stack_cursor;
+        let low = top.checked_sub(size).filter(|low| *low >= self.stack_floor)?;
+        self.stack_cursor = low.saturating_sub(STACK_GAP);
+        Some((None, low, top))
+    }
+
+    fn insert(
+        &mut self,
+        slot: Option<usize>,
+        handle: u32,
+        priority: u16,
+        context: CpuContext,
+        suspended: bool,
+        (stack_low, stack_top): (u32, u32),
+    ) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
         let thread = GuestThread {
-            id: self.next_id,
+            id,
             handle,
             priority,
-            context: cpu.new_thread_context(entry, argument, top, THREAD_RETURN),
+            context,
             last_error: 0,
             blocked: false,
             signal: 0,
             deadline: None,
             suspended,
             terminated: false,
-            stack_low: low,
-            stack_top: top,
+            stack_low,
+            stack_top,
         };
-        self.next_id += 1;
-        match reuse {
+        match slot {
             Some(i) => self.threads[i] = thread,
             None => self.threads.push(thread),
         }
-        // The creator stores the handle right after the call returns; a fresh
-        // slice guarantees the child cannot run before that store.
-        self.slice = SLICE_STEPS;
-        true
+        id
     }
 }
 

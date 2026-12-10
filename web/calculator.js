@@ -3,6 +3,7 @@
 
 import { FIRMWARE, LCD_HEIGHT, LCD_WIDTH, hex32, instantiateWasm } from './machine.js';
 import { Calculator, REAL_MIPS, Statistics, TOUCH } from './calculator-runtime.js';
+import { prepareEmbed, serveEmbed } from './embed.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -269,6 +270,7 @@ async function download(url) {
 const bytes = async (url) => new Uint8Array(await (await download(url)).arrayBuffer());
 
 async function start() {
+  prepareEmbed();
   const speed = remember.get('speed');
   if ([...$('speed').options].some((option) => option.value === speed)) $('speed').value = speed;
   showDebug(remember.get('debug') === '1' || new URLSearchParams(location.search).has('debug'));
@@ -304,6 +306,7 @@ async function start() {
   setInterval(updateDebug, 500);
   setInterval(saveDisk, 1000);
   requestAnimationFrame(animate);
+  serveEmbed(calc);
 }
 
 start().catch((error) => {

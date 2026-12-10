@@ -887,6 +887,13 @@ const UI_EVENT_KEY_UP: u32 = 0x0010_0000;
 const UI_EVENT_TOUCH_BEGIN: u32 = 1;
 const UI_EVENT_TOUCH_MOVE: u32 = 2;
 const UI_EVENT_TOUCH_END: u32 = 8;
+const UI_EVENT_SYSTEM: u32 = 0x100;
+const UI_EVENT_SYS_TIMER: u32 = 0x4000;
+/// System event codes (`on_ready` and `on_plug_out`, refs/primeshim/src/usbdhid.c).
+const USB_INSERTION: [u16; 2] = [45, 47];
+const USB_EJECTION: [u16; 1] = [36];
+/// Most bytes the firmware may send in one USB request.
+const USB_MAX_SEND: u32 = 1 << 16;
 
 /// Touch phase encoded in a GetEvent multipress entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -956,6 +963,26 @@ pub fn queue_touch_events(events: &[(u16, u16, u16, TouchPhase)]) -> bool {
         return false;
     }
     enqueue_input_packet(UiEventPacket::touch(events))
+}
+
+/// Connect or disconnect the USB cable and tell the firmware. `false` when its
+/// event queue has no room: nothing happened, try again later.
+pub fn plug_usb(cpu: &mut Cpu, plugged: bool) -> bool {
+    if cpu.usb.plugged() == plugged {
+        return true;
+    }
+    let codes: &[u16] = if plugged { &USB_INSERTION } else { &USB_EJECTION };
+    if INPUT_QUEUE.with(|queue| queue.borrow().len()) + 2 * codes.len() > UI_EVENT_QUEUE_CAPACITY {
+        return false;
+    }
+    cpu.usb.set_plugged(plugged);
+    for &code in codes {
+        let mut packet = UiEventPacket::zeroed(UI_EVENT_SYSTEM);
+        packet.put_u16(8, code);
+        enqueue_input_packet(packet);
+        enqueue_input_packet(UiEventPacket::zeroed(UI_EVENT_SYS_TIMER));
+    }
+    true
 }
 
 fn enqueue_input_packet(packet: UiEventPacket) -> bool {
@@ -1126,6 +1153,7 @@ fn device_io_control(
     cpu: &mut Cpu,
     kind: DeviceKind,
     request: u32,
+    (input, input_size): (u32, u32),
     out: u32,
     out_size: u32,
 ) -> (u32, u32) {
@@ -1204,15 +1232,33 @@ fn device_io_control(
             }
             (1, 16)
         }
-        DeviceKind::Usb => {
-            // USB on the PC host: primeshim's driver logs and answers 0 —
-            // there is no slave device to talk to
-            // (refs/primeshim/src/system_shim.c:941-944). Primeu2 models a
-            // connected controller (svc_devices.cpp:1075-1113); no boot call
-            // measures it, and the PC-host 0 is the honest answer for a
-            // layer with no host hardware.
-            (0, 0)
-        }
+        // USB: the requests of PrimeShim's driver for the real calculator
+        // (refs/primeshim/src/usbdhid.c, `usbd_deviceio_handler`), except for
+        // the result of a send: the firmware repeats it up to five times until
+        // the answer is non-zero (0x309d04e8), so 1 is success, not 0.
+        DeviceKind::Usb => match request {
+            4 => {
+                cpu.usb.enabled = true;
+                (1, 0)
+            }
+            258 => {
+                if input == 0 || input_size > USB_MAX_SEND {
+                    return (0, 0);
+                }
+                let data: Vec<u8> = (input..).take(input_size as usize).map(|a| cpu.bus.read8(a) as u8).collect();
+                (cpu.usb.guest_send(&data) as u32, 0)
+            }
+            259 => {
+                if cpu.usb.buffer == 0 {
+                    cpu.usb.buffer = st.alloc(cpu, crate::usb::REPORT_BYTES as u32).unwrap_or(0);
+                }
+                cpu.usb.register(input);
+                (1, 0)
+            }
+            // 0 means configured by a host.
+            263 => (!cpu.usb.plugged() as u32, 0),
+            _ => (0, 0),
+        },
     }
 }
 
@@ -2288,6 +2334,7 @@ fn arg(cpu: &mut Cpu, sp: u32, index: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // The service implementations
 // ---------------------------------------------------------------------------
+
 
 /// Service numbers, named after `refs/primeshim/tools/interruptmap.txt`.
 mod s {
@@ -4479,7 +4526,7 @@ fn invoke(st: &mut State, cpu: &mut Cpu, pc: u32, number: u32) -> (u32, bool) {
                 }
             };
             let (value, written) =
-                device_io_control(st, cpu, kind, a1, out, out_size);
+                device_io_control(st, cpu, kind, a1, (a2, a3), out, out_size);
             if retlen != 0 {
                 cpu.bus.write32(retlen, written);
             }
@@ -4820,7 +4867,7 @@ pub fn state(number: u32) -> ServiceState {
         s::READ_FILE => Ported { reference: "refs/primeshim/src/filesystem.c:1586 (_ReadFile copies from the stream and answers the bytes read, 0 at EOF; workspace-backed files carry real bytes, built-in entries still answer EOF)" },
         s::FILESIZE => Ported { reference: "refs/primeshim/src/filesystem.c:1173 (_filesize answers the open file's size; workspace-backed entries carry the file's real length, built-in entries 0)" },
         s::CREATE_FILE => Ported { reference: "refs/primeshim/src/system_shim.c:1016 (SDKLIB_CreateFile(name) opens the named stream and hands back a handle; the \\\\?\\ kernel devices — ARCH/BACK/BAT/FACTORY/USB, classified as primeu2 does (refs/primeu2/PrimU/svc_devices.cpp:198-242) — answer a device handle minted from primeu2's 0xDEEF0000 domain (RegisterHandle :361-370, the counter initialised at :159) before the workspace lookup) and the regular path opens the workspace VFS's file as primeu2's CreateFile does (svc_devices.cpp:392) — answering 0 where it answers INVALID_HANDLE_VALUE, this layer's invalid-handle convention" },
-        s::DEVICE_IO_CONTROL => Ported { reference: "refs/primeu2/PrimU/svc_devices.cpp:630-1169 (BACK 0x109 → [out]=3 retlen 4 ret 1 at :841-847; FACTORY 0x100/0x101 → ret 1 at :1010-1015,:1017-1022, 0x102 → zero-fill + retlen=outSize at :1024-1041; ARCH 0x100/0x104/0x105 → [out]=0 retlen 4 ret 1 at :709-715,739-746; per-kind zero-fill defaults; invalid handle → 0 at :638-642) and refs/primeshim/src/system_shim.c:1022-1038 with device.c:139-177 (ARCH [out]=0, BAT 4×3.0f at system_shim.c:947-964 with its EINVAL guard, BACK/FACTORY compat → 1 at :995-1004, EBADF → 0 for an invalid handle) — all answers pure constants per spec §8.8" },
+        s::DEVICE_IO_CONTROL => Ported { reference: "refs/primeu2/PrimU/svc_devices.cpp:630-1169 (BACK 0x109 → [out]=3 retlen 4 ret 1 at :841-847; FACTORY 0x100/0x101 → ret 1 at :1010-1015,:1017-1022, 0x102 → zero-fill + retlen=outSize at :1024-1041; ARCH 0x100/0x104/0x105 → [out]=0 retlen 4 ret 1 at :709-715,739-746; per-kind zero-fill defaults; invalid handle → 0 at :638-642) and refs/primeshim/src/system_shim.c:1022-1038 with device.c:139-177 (ARCH [out]=0, BAT 4×3.0f at system_shim.c:947-964 with its EINVAL guard, BACK/FACTORY compat → 1 at :995-1004, EBADF → 0 for an invalid handle) — all answers pure constants per spec §8.8; USB 4/258/259/263 as refs/primeshim/src/usbdhid.c usbd_deviceio_handler, with 1 for a successful send as the firmware expects" },
         s::CLOSE_HANDLE => Ported { reference: "refs/primeu2/PrimU/svc_devices.cpp:1171-1193 (1 for a handle it held, 0 for anything else; 0 and INVALID_HANDLE_VALUE invalid before the lookup) — the implemented shape; refs/primeshim/src/system_shim.c:1040-1043 routes to device_close (device.c:182-207), which answers the same 1/0 by slot membership, so the audit's row-12 note (\"0 or -1\") reads the errno, not the return; the disagreement is recorded for Brief 2's caller-disassembly resolution" },
 
         _ => Unimplemented { reason: "no implementation yet" },

@@ -68,6 +68,10 @@
 //! (`Vfs::to_archive`). They stay attached across `prime_load`, like flash
 //! across a reset.
 //!
+//! USB (`prime_usb_*`): the calculator's USB device port, in 64-byte HID
+//! reports. The firmware speaks HP's connectivity protocol on it. A reset
+//! (`prime_load`) leaves it unplugged.
+//!
 //! Key matrix (`prime_key_*`): an 8x8 bit matrix for the bring-up page, kept in
 //! the host ABI layer. The firmware never reads a matrix, so nothing here
 //! reaches it; use `prime_send_key` for that.
@@ -149,6 +153,8 @@ struct State {
     /// The module [`prime_jit_build`] made last, and the table it needs.
     jit: Vec<u8>,
     jit_table_end: u32,
+    /// One USB report on its way in or out; see [`prime_usb_ptr`].
+    usb: prime_core::usb::Report,
 }
 
 impl State {
@@ -173,6 +179,7 @@ impl State {
             hle_stale: false,
             blocks: Vec::new(),
             disk: Vec::new(),
+            usb: [0; prime_core::usb::REPORT_BYTES],
             jit: Vec::new(),
             jit_table_end: 0,
         }
@@ -441,6 +448,51 @@ pub extern "C" fn prime_send_touch(x: u32, y: u32, phase: u32) -> u32 {
         _ => TouchPhase::End,
     };
     svc::queue_touch_events(&[(0, x as u16, y as u16, phase)]) as u32
+}
+
+// ---------------------------------------------------------------- USB
+
+/// Plug the USB cable in (1) or out (0). Returns 1, or 0 when the firmware's
+/// event queue is full or there is no machine.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_usb_plug(plugged: u32) -> u32 {
+    unsafe { SOC.as_mut() }.map_or(0, |soc| svc::plug_usb(&mut soc.cpu, plugged != 0) as u32)
+}
+
+/// 0 unplugged, 1 plugged in, 2 the firmware also listens.
+#[no_mangle]
+pub extern "C" fn prime_usb_state() -> u32 {
+    machine().map_or(0, |soc| soc.cpu.usb.plugged() as u32 + soc.cpu.usb.ready() as u32)
+}
+
+/// Buffer for one report, shared by [`prime_usb_send`] and [`prime_usb_receive`].
+#[no_mangle]
+pub extern "C" fn prime_usb_ptr() -> *mut u8 {
+    state().usb.as_mut_ptr()
+}
+
+/// Send the first `len` bytes of the buffer, at most 64, to the calculator.
+/// Returns 1, or 0 when it is unplugged or its queue is full.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_usb_send(len: usize) -> u32 {
+    let Some(report) = state().usb.get(..len) else { return 0 };
+    unsafe { SOC.as_mut() }.map_or(0, |soc| soc.usb_send(report) as u32)
+}
+
+/// Put the next report from the calculator in the buffer. Returns its length,
+/// or 0 when there is none.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn prime_usb_receive() -> usize {
+    match unsafe { SOC.as_mut() }.and_then(|soc| soc.cpu.usb.host_receive()) {
+        Some(report) => {
+            state().usb = report;
+            report.len()
+        }
+        None => 0,
+    }
 }
 
 // ---------------------------------------------------------------- execution

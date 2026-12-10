@@ -349,6 +349,9 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_send_key(code, down)` / `prime_send_touch(x, y, phase)` | real input for the firmware; 0 means its queue is full, send again later |
 | `prime_disk_attach/restore/save/ptr/version` | the calculator's drives as one archive |
 | `prime_set_steps_per_tick(n)` | emulated CPU speed, `n / 80` MIPS, at any time |
+| `prime_usb_plug(1 or 0)` | plug the USB cable in or out; 0 means the event queue is full, try again later |
+| `prime_usb_state()` | 0 unplugged, 1 plugged, 2 the firmware's driver listens |
+| `prime_usb_ptr()` / `prime_usb_send(len)` / `prime_usb_receive()` | 64-byte HID reports: write one at the pointer and send it (0: queue full), or receive one there (its length, 0 when none) |
 | `prime_run_fast` | as `prime_run`, same result, without the instruction tail |
 | `prime_jit_enable/build/ptr/table_end/install/regions` | translated code; see `Translator` in `machine.js` |
 | `prime_fingerprint` | hash of the whole machine, to compare two ways of running |
@@ -358,6 +361,16 @@ cargo run --offline --release -q -p prime-cli -- \
 | `prime_scan_*` | RAM-change scan |
 
 The full contract lives in `crates/prime-wasm/src/lib.rs`.
+
+## Embedding and USB
+
+`index.html?embed` in an iframe drops the page chrome, takes `&theme=dark|light`,
+and lets the page around it (of the same origin only) plug into the
+calculator's USB port. The messages are described at the top of `embed.js`;
+`Calculator.plug` in `calculator-runtime.js` does the work. PrimeDev uses this
+to connect to the emulator as to a calculator. `node web/usb-check.mjs` checks
+the port headless; `docs/evidence/2026-12-10-usb-connectivity.md` has what the
+firmware's driver does.
 
 ## Known limits of the bring-up page
 
