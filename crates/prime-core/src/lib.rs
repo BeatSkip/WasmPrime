@@ -7,7 +7,9 @@
 pub mod bus;
 pub mod cpu;
 pub mod feed;
+mod heap;
 pub mod loader;
+pub mod sched;
 pub mod soc;
 pub mod svc;
 pub mod timer;
@@ -17,7 +19,8 @@ pub use bus::{Bus, FirstTouch};
 pub use cpu::{Cpu, CpuContext, Fault};
 pub use feed::{Feed, FeedError};
 pub use loader::{ImageInfo, LoadError, DEFAULT_BASE};
-pub use soc::{GuestThreadReport, RunReport, Soc, StopReason};
+pub use sched::GuestThreadReport;
+pub use soc::{RunReport, Soc, StopReason};
 pub use vfs::{Entry, Vfs};
 
 /// One-shot helper: boot `image` and run up to `max_steps` instructions.

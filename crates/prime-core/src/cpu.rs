@@ -21,6 +21,8 @@ const FLAG_N: u32 = 1 << 31;
 const FLAG_Z: u32 = 1 << 30;
 const FLAG_C: u32 = 1 << 29;
 const FLAG_V: u32 = 1 << 28;
+/// Sticky saturation flag (ARMv5TE).
+const FLAG_Q: u32 = 1 << 27;
 const FLAG_T: u32 = 1 << 5;
 const FLAG_F: u32 = 1 << 6;
 const FLAG_A: u32 = 1 << 8;
@@ -68,11 +70,13 @@ pub struct Cpu {
     pub image_end: u32,
     pub last_exception: Option<(u32, u32)>,
     /// Most recent (pc, opcode) pairs, oldest first.
-    pub tail: Vec<(u32, u32)>,
+    pub tail: std::collections::VecDeque<(u32, u32)>,
     /// BESTA service calls issued by the firmware: (pc, syscall number).
     pub svc_calls: Vec<(u32, u32)>,
     /// Bump allocator handing out object handles for HLE services.
     pub svc_heap: u32,
+    /// Blocking-service handshake with the guest-thread scheduler.
+    pub wait: crate::sched::WaitPort,
     /// Exploratory mode: treat undecoded Thumb-2 words as no-ops and record
     /// them, so the trace shows how much of the wall is decode vs. semantics.
     pub lenient: bool,
@@ -103,9 +107,10 @@ impl Cpu {
             vector_base: entry & !0x3F,
             image_end: entry.wrapping_add(bus_len),
             last_exception: None,
-            tail: Vec::with_capacity(TAIL_LEN + 1),
+            tail: std::collections::VecDeque::with_capacity(TAIL_LEN),
             svc_calls: Vec::new(),
             svc_heap: 0,
+            wait: Default::default(),
             lenient: false,
             skipped: Vec::new(),
         };
@@ -146,7 +151,13 @@ impl Cpu {
     /// The new thread shares this CPU's mode/flags and address space, but gets
     /// zeroed general registers, an independent stack pointer and fresh banks.
     /// The low bit of `entry` selects ARM/Thumb as for a function pointer.
-    pub fn new_thread_context(&self, entry: u32, argument: u32, stack_top: u32) -> CpuContext {
+    pub fn new_thread_context(
+        &self,
+        entry: u32,
+        argument: u32,
+        stack_top: u32,
+        return_to: u32,
+    ) -> CpuContext {
         let mut cpsr = self.cpsr;
         if entry & 1 != 0 {
             cpsr |= FLAG_T;
@@ -164,6 +175,7 @@ impl Cpu {
         let mut r = [0; 16];
         r[0] = argument;
         r[13] = stack_top;
+        r[14] = return_to;
         r[15] = entry & !1;
         CpuContext {
             r,
@@ -394,9 +406,9 @@ impl Cpu {
 
     fn push_tail(&mut self, pc: u32, opcode: u32) {
         if self.tail.len() == TAIL_LEN {
-            self.tail.remove(0);
+            self.tail.pop_front();
         }
-        self.tail.push((pc, opcode));
+        self.tail.push_back((pc, opcode));
     }
 
     fn in_image(&self, addr: u32) -> bool {
@@ -418,6 +430,9 @@ impl Cpu {
         } else {
             self.step_arm(pc)
         };
+        if result.is_ok() {
+            return result;
+        }
         if let (true, Err(Fault::Unimplemented { pc, opcode, .. })) = (self.lenient, &result) {
             if self.skipped.len() < 512 {
                 self.skipped.push((*pc, *opcode));
@@ -441,6 +456,7 @@ impl Cpu {
         self.arm_execute(ins, pc)
     }
 
+    #[inline(never)]
     fn step_thumb(&mut self, pc: u32) -> Result<(), Fault> {
         let hw1 = self.read16(pc) as u16;
         self.push_tail(pc, hw1 as u32);
@@ -504,6 +520,18 @@ impl Cpu {
     }
 
     fn arm_execute(&mut self, ins: u32, pc: u32) -> Result<(), Fault> {
+        // The bulk of any program first; the rest is told apart below.
+        match (ins >> 25) & 7 {
+            // Data processing, except the multiply/extra load-store space and
+            // the S-less compares (miscellaneous instructions).
+            0 if ins & 0x90 != 0x90 && ins & 0x0190_0000 != 0x0100_0000 => {
+                return self.arm_data_processing(ins, pc)
+            }
+            1 if ins & 0x0190_0000 != 0x0100_0000 => return self.arm_data_processing(ins, pc),
+            2 | 3 => return self.arm_single_transfer(ins, pc),
+            4 => return self.arm_block_transfer(ins, pc),
+            _ => {}
+        }
         // BX / BLX register
         if ins & 0x0fff_fff0 == 0x012f_ff10 {
             let rm = (ins & 0xf) as usize;
@@ -555,17 +583,10 @@ impl Cpu {
             }
             return self.arm_halfword_transfer(ins, pc);
         }
-        // data processing
-        if ins & 0x0c00_0000 == 0 {
-            return self.arm_data_processing(ins, pc);
-        }
-        // single data transfer
-        if ins & 0x0c00_0000 == 0x0400_0000 {
-            return self.arm_single_transfer(ins, pc);
-        }
-        // block transfer
-        if ins & 0x0e00_0000 == 0x0800_0000 {
-            return self.arm_block_transfer(ins, pc);
+        // The compare opcodes without S are not compares but the miscellaneous
+        // space (CLZ, the DSP multiplies, saturating arithmetic).
+        if ins & 0x0d90_0000 == 0x0100_0000 {
+            return self.arm_misc(ins, pc);
         }
         // branch
         if ins & 0x0e00_0000 == 0x0a00_0000 {
@@ -624,6 +645,9 @@ impl Cpu {
 
     /// High-level emulation of one BESTA service call: delegated to the
     /// service layer (`svc.rs`), which owns service semantics.
+    ///
+    /// Out of line: inlined, its stack frame would be paid by every step.
+    #[inline(never)]
     fn svc(&mut self, pc: u32, number: u32) {
         self.r[0] = crate::svc::dispatch(self, pc, number);
     }
@@ -733,6 +757,67 @@ impl Cpu {
         Ok(())
     }
 
+    /// `cond 00x10xx0`: what is left after BX/BLX, MRS/MSR and the extra
+    /// load/stores. Anything unknown faults; it must never pass as a compare.
+    #[inline(never)]
+    fn arm_misc(&mut self, ins: u32, pc: u32) -> Result<(), Fault> {
+        let hi = ((ins >> 16) & 0xf) as usize;
+        let lo = ((ins >> 12) & 0xf) as usize;
+        let rs = ((ins >> 8) & 0xf) as usize;
+        let rm = self.r[(ins & 0xf) as usize];
+        // CLZ
+        if ins & 0x0fff_0ff0 == 0x016f_0f10 {
+            self.r[lo] = rm.leading_zeros();
+            return Ok(());
+        }
+        // QADD / QSUB / QDADD / QDSUB
+        if ins & 0x0f90_0ff0 == 0x0100_0050 {
+            let mut rn = self.r[hi] as i32;
+            if ins & (1 << 22) != 0 {
+                rn = self.saturate(rn as i64 * 2);
+            }
+            let rn = if ins & (1 << 21) != 0 { -(rn as i64) } else { rn as i64 };
+            self.r[lo] = self.saturate(rm as i32 as i64 + rn) as u32;
+            return Ok(());
+        }
+        // SMLAxy / SMLAWy / SMULWy / SMLALxy / SMULxy
+        if ins & 0x0f90_0090 == 0x0100_0080 {
+            let half = |v: u32, top: bool| (if top { v >> 16 } else { v }) as i16 as i64;
+            let x = ins & (1 << 5) != 0;
+            let rs = half(self.r[rs], ins & (1 << 6) != 0);
+            let op = (ins >> 21) & 3;
+            match op {
+                0b10 => {
+                    let acc = ((self.r[hi] as u64) << 32) | self.r[lo] as u64;
+                    let sum = acc.wrapping_add((half(rm, x) * rs) as u64);
+                    self.r[lo] = sum as u32;
+                    self.r[hi] = (sum >> 32) as u32;
+                }
+                _ => {
+                    let wide = op == 0b01;
+                    let product = if wide { (rm as i32 as i64 * rs) >> 16 } else { half(rm, x) * rs };
+                    let accumulate = op == 0b00 || (wide && !x);
+                    let sum = product + if accumulate { self.r[lo] as i32 as i64 } else { 0 };
+                    if sum != sum as i32 as i64 {
+                        self.cpsr |= FLAG_Q;
+                    }
+                    self.r[hi] = sum as u32;
+                }
+            }
+            return Ok(());
+        }
+        Err(Fault::Unimplemented { pc, opcode: ins, thumb: false, note: "ARM miscellaneous encoding" })
+    }
+
+    /// Clamp to 32 bits, setting the sticky Q flag when that changes the value.
+    fn saturate(&mut self, value: i64) -> i32 {
+        let clamped = value.clamp(i32::MIN as i64, i32::MAX as i64);
+        if clamped != value {
+            self.cpsr |= FLAG_Q;
+        }
+        clamped as i32
+    }
+
     fn arm_data_processing(&mut self, ins: u32, pc: u32) -> Result<(), Fault> {
         let opcode = (ins >> 21) & 0xf;
         let set_flags = (ins >> 20) & 1 == 1;
@@ -746,7 +831,7 @@ impl Cpu {
             (v, c)
         } else {
             let rm = (ins & 0xf) as usize;
-            let value = self.r[rm];
+            let value = if rm == 15 { self.r[15].wrapping_add(4) } else { self.r[rm] };
             if (ins >> 4) & 1 == 1 {
                 let rs = ((ins >> 8) & 0xf) as usize;
                 let amount = self.r[rs] & 0xff;
@@ -824,20 +909,15 @@ impl Cpu {
                 self.set_nz(result);
                 self.set_flag(FLAG_C, shifter_carry);
             } else {
-                let subtract = matches!(opcode, 0x2 | 0x3 | 0x6 | 0x7);
-                let (res, c, v) = if subtract {
-                    let (r1, c1, v1) = add_with_carry(a, !op2, true);
-                    if matches!(opcode, 0x3 | 0x7) {
-                        // RSB/RSC: op2 - a
-                        let (r2, c2, v2) = add_with_carry(op2, !a, true);
-                        (r2, c2, v2)
-                    } else {
-                        (r1, c1, v1)
-                    }
-                } else {
-                    add_with_carry(a, op2, matches!(opcode, 0x5))
+                let (_, c, v) = match opcode {
+                    0x2 => add_with_carry(a, !op2, true),
+                    0x3 => add_with_carry(op2, !a, true),
+                    0x4 => add_with_carry(a, op2, false),
+                    0x5 => add_with_carry(a, op2, carry_in),
+                    0x6 => add_with_carry(a, !op2, carry_in),
+                    _ => add_with_carry(op2, !a, carry_in),
                 };
-                self.set_nz(if subtract { result } else { res });
+                self.set_nz(result);
                 self.set_flag(FLAG_C, c);
                 self.set_flag(FLAG_V, v);
             }
@@ -908,6 +988,7 @@ impl Cpu {
     /// `bits 6:5` (SH) with L select the operation:
     /// 01 + L=1 LDRH, 01 + L=0 STRH, 10 + L=1 LDRSB, 10 + L=0 LDRD,
     /// 11 + L=1 LDRSH, 11 + L=0 STRD.
+    #[inline(never)]
     fn arm_halfword_transfer(&mut self, ins: u32, _pc: u32) -> Result<(), Fault> {
         let pre = (ins >> 24) & 1 == 1;
         let up = (ins >> 23) & 1 == 1;
@@ -922,7 +1003,7 @@ impl Cpu {
         } else {
             self.r[(ins & 0xf) as usize]
         };
-        let base = self.r[rn];
+        let base = if rn == 15 { self.r[15].wrapping_add(4) } else { self.r[rn] };
         let offset = if up { offset } else { offset.wrapping_neg() };
         let addr = if pre { base.wrapping_add(offset) } else { base };
 
@@ -974,6 +1055,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[inline(never)]
     fn arm_block_transfer(&mut self, ins: u32, _pc: u32) -> Result<(), Fault> {
         let pre = (ins >> 24) & 1 == 1;
         let up = (ins >> 23) & 1 == 1;
@@ -998,10 +1080,10 @@ impl Cpu {
             base.wrapping_sub(4 * (count - 1))
         };
         let mut addr = start;
-        for i in 0..16 {
-            if list & (1 << i) == 0 {
-                continue;
-            }
+        let mut left = list;
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
             if load {
                 let value = self.read32(addr);
                 if i == 15 {
@@ -2148,15 +2230,16 @@ mod context_tests {
     fn new_thread_context_sets_argument_stack_and_interworking_state() {
         let mut cpu = cpu();
         cpu.cpsr = MODE_SVC | FLAG_C;
-        let thumb = cpu.new_thread_context(0x1801, 0xfeed, 0x1f00);
+        let thumb = cpu.new_thread_context(0x1801, 0xfeed, 0x1f00, 0xffff_0100);
         assert_eq!(thumb.r[0], 0xfeed);
         assert_eq!(thumb.r[13], 0x1f00);
+        assert_eq!(thumb.r[14], 0xffff_0100);
         assert_eq!(thumb.r[15], 0x1800);
         assert_eq!(thumb.cpsr & (0x1f | FLAG_T), MODE_SVC | FLAG_T);
         assert!(thumb.r[1..13].iter().all(|value| *value == 0));
         assert_eq!(thumb.banks[2].sp, 0x1f00);
 
-        let arm = cpu.new_thread_context(0x1800, 7, 0x1e00);
+        let arm = cpu.new_thread_context(0x1800, 7, 0x1e00, 0xffff_0100);
         assert_eq!(arm.r[15], 0x1800);
         assert_eq!(arm.cpsr & FLAG_T, 0);
         assert_eq!(arm.cpsr & FLAG_C, FLAG_C);

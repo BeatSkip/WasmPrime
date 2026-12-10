@@ -247,6 +247,17 @@ impl TimerBlock {
         }
     }
 
+    /// Let up to `max` steps pass at once, stopping short of the next tick.
+    /// Returns how many; the same as calling [`Self::on_step`] that often.
+    pub fn skip(&mut self, max: u64) -> u64 {
+        if !self.started {
+            return max;
+        }
+        let n = max.min(self.steps_per_tick.saturating_sub(self.step_acc + 1) as u64);
+        self.step_acc += n as u32;
+        n
+    }
+
     /// Ticks elapsed since construction (each tick = `steps_per_tick`
     /// executed instructions while the timer runs).
     pub fn ticks(&self) -> u64 {

@@ -75,6 +75,10 @@ pub struct Vfs {
     files: BTreeMap<String, Vec<u8>>,
     /// Normalised DOS paths of every directory, including `""` for the root.
     dirs: BTreeSet<String>,
+    /// Normalised path → its last component as it was spelled on creation.
+    /// Lookup ignores case, but enumeration must not: the firmware matches its
+    /// own extensions (`.hpapp`, `.hpprgm`) case-sensitively.
+    names: BTreeMap<String, String>,
 }
 
 impl Vfs {
@@ -83,6 +87,7 @@ impl Vfs {
         let mut vfs = Vfs {
             files: BTreeMap::new(),
             dirs: BTreeSet::new(),
+            names: BTreeMap::new(),
         };
         // The tree root is a real DOS directory even though it has no name.
         vfs.dirs.insert(String::new());
@@ -129,6 +134,7 @@ impl Vfs {
                     format!("workspace entry {name:?} in {} is not a DOS name", abs.display()),
                 ));
             };
+            self.names.insert(key.clone(), name);
             if kind.is_dir() {
                 self.dirs.insert(key.clone());
                 self.walk(&entry.path(), &key)?;
@@ -181,8 +187,8 @@ impl Vfs {
     /// Enumerate one directory with the entries' full names: `(long name,
     /// entry)` pairs, in the same deterministic order as [`Vfs::list`].
     ///
-    /// The long name is the store's own (upper-case, normalised) component —
-    /// exactly what [`Vfs::resolve`] accepts back — and it is the whole name:
+    /// The long name is the component as it was spelled on disk —
+    /// [`Vfs::resolve`] accepts it back in any case — and it is the whole name:
     /// [`Entry::name`] truncates at [`NAME_BYTES`] bytes, but a find context
     /// has to report the full name (Batch B's review minor 8) or the guest
     /// could never ask for the file it was told about. Sorting is by that
@@ -208,6 +214,7 @@ impl Vfs {
                 true => 0,
                 false => self.files.get(path).map_or(0, |b| b.len() as u32),
             };
+            let name = self.names.get(path).map_or(name, String::as_str);
             out.push((
                 name,
                 Entry {
@@ -221,7 +228,7 @@ impl Vfs {
         // truncate to the same field, and enumeration order must not depend on
         // which map they came from. Within one directory the entries share
         // their parent, so sorting by component equals sorting by path.
-        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        out.sort_by_cached_key(|(name, _)| name.to_ascii_uppercase());
         out.into_iter().map(|(name, entry)| (name.to_string(), entry)).collect()
     }
 
@@ -245,9 +252,113 @@ impl Vfs {
             return false;
         }
         match split_parent(&key) {
-            Some((parent, _)) if self.dirs.contains(parent) => self.dirs.insert(key),
+            Some((parent, _)) if self.dirs.contains(parent) => {
+                self.names.insert(key.clone(), last_component(dos_path).to_string());
+                self.dirs.insert(key)
+            }
             _ => false,
         }
+    }
+
+    /// Forget the saved settings, so the next boot is a calculator's first: the
+    /// unlock screen, the language choice and the initial configuration. The
+    /// committed tree carries the reference author's settings (Chinese).
+    pub fn forget_settings(&mut self) {
+        for name in ["settings", "calc.hpsettings"] {
+            self.remove(&format!("C:\\DATA\\{name}"));
+        }
+    }
+
+    /// Does a directory exist at this path?
+    pub fn is_dir(&self, dos_path: &str) -> bool {
+        normalise(dos_path).is_some_and(|key| self.dirs.contains(&key))
+    }
+
+    /// Borrow a file's contents.
+    pub fn file(&self, dos_path: &str) -> Option<&Vec<u8>> {
+        self.files.get(&normalise(dos_path)?)
+    }
+
+    /// Borrow a file's contents for writing.
+    pub fn file_mut(&mut self, dos_path: &str) -> Option<&mut Vec<u8>> {
+        self.files.get_mut(&normalise(dos_path)?)
+    }
+
+    /// Create an empty file, or empty an existing one. Fails when the parent
+    /// directory is missing or the name is a directory.
+    pub fn create(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        if self.dirs.contains(&key) {
+            return false;
+        }
+        match split_parent(&key) {
+            Some((parent, _)) if !parent.is_empty() && self.dirs.contains(parent) => {
+                if !self.files.contains_key(&key) {
+                    self.names.insert(key.clone(), last_component(dos_path).to_string());
+                }
+                self.files.insert(key, Vec::new());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Delete a file. `false` when there is none (directories included).
+    pub fn remove(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        let removed = self.files.remove(&key).is_some();
+        if removed {
+            self.names.remove(&key);
+        }
+        removed
+    }
+
+    /// Delete an *empty* directory. A drive root cannot be removed.
+    pub fn rmdir(&mut self, dos_path: &str) -> bool {
+        let Some(key) = normalise(dos_path) else {
+            return false;
+        };
+        let prefix = format!("{key}\\");
+        let occupied = self.files.keys().chain(&self.dirs).any(|path| path.starts_with(&prefix));
+        if !key.contains('\\') || occupied || !self.dirs.remove(&key) {
+            return false;
+        }
+        self.names.remove(&key);
+        true
+    }
+
+    /// Rename a file or a whole directory. Fails when the source is missing,
+    /// the target exists under another key, or its parent does not.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        let (Some(old), Some(new)) = (normalise(from), normalise(to)) else {
+            return false;
+        };
+        let exists = |v: &Self, key: &str| v.files.contains_key(key) || v.dirs.contains(key);
+        let parent_ok =
+            split_parent(&new).is_some_and(|(parent, _)| !parent.is_empty() && self.dirs.contains(parent));
+        let into_itself = new.starts_with(&format!("{old}\\"));
+        if !old.contains('\\')
+            || !exists(self, &old)
+            || (new != old && exists(self, &new))
+            || !parent_ok
+            || into_itself
+        {
+            return false;
+        }
+        let moved = |path: &str| -> Option<String> {
+            let rest = path.strip_prefix(old.as_str())?;
+            (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{new}{rest}"))
+        };
+        let rekey = |path: String| moved(&path).unwrap_or(path);
+        self.files = std::mem::take(&mut self.files).into_iter().map(|(k, v)| (rekey(k), v)).collect();
+        self.dirs = std::mem::take(&mut self.dirs).into_iter().map(rekey).collect();
+        self.names = std::mem::take(&mut self.names).into_iter().map(|(k, v)| (rekey(k), v)).collect();
+        self.names.insert(new.clone(), last_component(to).to_string());
+        true
     }
 
     /// Reported free space on `drive` (`'A'` or `'C'`, either case).
@@ -320,6 +431,11 @@ fn normalise(path: &str) -> Option<String> {
         out.push_str(&part.to_ascii_uppercase());
     }
     Some(out)
+}
+
+/// The last component of a path, spelled as given.
+fn last_component(path: &str) -> &str {
+    path.trim_end_matches(['\\', '/']).rsplit(['\\', '/', ':']).next().unwrap_or(path)
 }
 
 /// Split a key into (parent key, last component). `None` for the root.

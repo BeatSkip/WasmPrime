@@ -97,8 +97,8 @@ pub const SERIAL: u32 = 0;
 /// are replaced by this measurement.
 pub const FREE_SPACE: [u32; 2] = [8_926_720, 33_578];
 
-/// The path `GetCurrentPathA` (0x10119) answers, i.e. the guest's working
-/// directory at boot. `svc` already answers exactly this string.
+/// The guest's working directory at boot; its drive is the one
+/// `FSGetDiskRoomState` measures.
 pub const CURRENT_PATH: &str = "A:\\";
 
 /// FNV-1a 64 over the committed `workspace/` tree, computed with the layout

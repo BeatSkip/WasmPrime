@@ -1534,7 +1534,7 @@ fn print_tail(soc: &mut Soc, n: usize) {
     let tail = soc.cpu.tail.clone();
     let start = tail.len().saturating_sub(n);
     println!("\nlast {} instructions (oldest first):", tail.len() - start);
-    for (pc, stored) in &tail[start..] {
+    for (pc, stored) in tail.iter().skip(start) {
         // `Cpu::tail` stores the *whole* word for ARM and the first halfword for
         // Thumb; recover the true width by re-reading memory.
         let w32 = if in_image(soc, *pc) { soc.cpu.bus.read32(*pc) } else { 0 };

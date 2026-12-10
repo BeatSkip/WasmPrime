@@ -27,8 +27,7 @@ fn the_gate_counts_the_wall_we_measured() {
     let Some(mut soc) = boot() else { return };
     soc.run(2_000_000);
     let g = svc::gate();
-    assert_eq!(g.reached, 40, "40 distinct services at 2M steps after P3 (OSWaitForEvent error loop gone; GetActiveLCD derived)");
-    assert_eq!(g.unimplemented, 7,
-        "the follow-ups 2M unimplemented list: __wfopen/__wremove/_wchdir, the profile strings, SetSystemVariable/SetAutoPowerOff (DeviceIoControl and CloseHandle left it for the \\\\?\\ device table)");
+    assert_eq!(g.reached, 43, "43 distinct services at 2M steps");
+    assert_eq!(g.unimplemented, 0, "every service the boot reaches is implemented");
     assert_eq!(g.derived, 1, "GetActiveLCD derived from armfir-2025-15270.elf@0x306056b0");
 }

@@ -1071,3 +1071,83 @@ fn lenient_mode_is_off_by_default() {
 }
 
 
+
+// ---- ARMv5TE: carry chains, misc space, PC operands ---------------------------
+
+/// Run one A32 word with the given r0..r3 and carry; returns the CPU after it.
+fn arm1(word: u32, regs: [u32; 4], carry: bool) -> Cpu {
+    let mut cpu = arm(&[word]);
+    cpu.r[..4].copy_from_slice(&regs);
+    cpu.cpsr = if carry { cpu.cpsr | FLAG_C } else { cpu.cpsr & !FLAG_C };
+    cpu.step().unwrap();
+    cpu
+}
+
+fn nzcv(cpu: &Cpu) -> (bool, bool, bool, bool) {
+    let f = |bit| cpu.cpsr & bit != 0;
+    (f(FLAG_N), f(FLAG_Z), f(FLAG_C), f(FLAG_V))
+}
+
+#[test]
+fn arm_carry_chain_flags_include_the_incoming_carry() {
+    // sbcs r0, r1, #0 — the high half of a 64-bit `0 < 100000000` compare.
+    let c = arm1(0xe2d1_0000, [9, 0, 0, 0], false);
+    assert_eq!((c.r[0], nzcv(&c)), (u32::MAX, (true, false, false, false)));
+    let c = arm1(0xe2d1_0000, [9, 0, 0, 0], true);
+    assert_eq!((c.r[0], nzcv(&c)), (0, (false, true, true, false)));
+    // adcs r0, r1, r2
+    let c = arm1(0xe0b1_0002, [9, u32::MAX, 0, 0], false);
+    assert_eq!((c.r[0], nzcv(&c)), (u32::MAX, (true, false, false, false)));
+    let c = arm1(0xe0b1_0002, [9, u32::MAX, 0, 0], true);
+    assert_eq!((c.r[0], nzcv(&c)), (0, (false, true, true, false)));
+    // rscs r0, r1, #0
+    let c = arm1(0xe2f1_0000, [9, 0, 0, 0], false);
+    assert_eq!((c.r[0], nzcv(&c)), (u32::MAX, (true, false, false, false)));
+}
+
+#[test]
+fn arm_clz_writes_its_result_and_leaves_the_flags() {
+    for (value, zeros) in [(0, 32), (1, 31), (0x0001_0000, 15), (u32::MAX, 0)] {
+        let c = arm1(0xe16f_0f11, [9, value, 0, 0], true); // clz r0, r1
+        assert_eq!((c.r[0], nzcv(&c)), (zeros, (false, false, true, false)));
+    }
+}
+
+#[test]
+fn arm_halfword_multiplies() {
+    let (a, b) = (0x0003_fffe, 0xfffb_0007); // halves: top 3 / -5, bottom -2 / 7
+    let run = |word| arm1(word, [1000, a, b, 100], false).r[0] as i32;
+    assert_eq!(run(0xe160_0281), -14); // smulbb r0, r1, r2
+    assert_eq!(run(0xe160_02a1), 21); // smultb
+    assert_eq!(run(0xe160_02c1), 10); // smulbt
+    assert_eq!(run(0xe160_02e1), -15); // smultt
+    assert_eq!(run(0xe100_3281), 86); // smlabb r0, r1, r2, r3
+    assert_eq!(run(0xe120_02a1), ((a as i64 * 7) >> 16) as i32); // smulwb
+    assert_eq!(run(0xe120_3281), ((a as i64 * 7) >> 16) as i32 + 100); // smlawb
+    // smlalbb r0, r3, r1, r2 borrows through the 64-bit accumulator.
+    let c = arm1(0xe143_0281, [1, a, b, 0], false);
+    assert_eq!((c.r[0] as i32, c.r[3]), (-13, u32::MAX));
+}
+
+#[test]
+fn arm_saturating_arithmetic() {
+    let max = i32::MAX as u32;
+    assert_eq!(arm1(0xe102_0051, [0, max, 1, 0], false).r[0], max); // qadd r0, r1, r2
+    assert_eq!(arm1(0xe122_0051, [0, 5, 7, 0], false).r[0] as i32, -2); // qsub
+    let c = arm1(0xe142_0051, [0, 0, max, 0], false); // qdadd saturates the doubling
+    assert_eq!((c.r[0], c.cpsr >> 27 & 1), (max, 1));
+}
+
+#[test]
+fn arm_pc_operands_read_eight_ahead() {
+    assert_eq!(arm1(0xe1a0_000f, [0; 4], false).r[0], BASE + 8); // mov r0, pc
+    let mut cpu = arm(&[0xe1df_00b0, 0, 0x0000_beef]); // ldrh r0, [pc]
+    cpu.step().unwrap();
+    assert_eq!(cpu.r[0], 0xbeef);
+}
+
+#[test]
+fn arm_unknown_miscellaneous_encodings_fault_instead_of_running_as_compares() {
+    let mut cpu = arm(&[0xe120_0070]); // bkpt
+    assert!(matches!(cpu.step(), Err(Fault::Unimplemented { .. })));
+}

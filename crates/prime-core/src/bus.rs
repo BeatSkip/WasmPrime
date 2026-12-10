@@ -328,7 +328,15 @@ impl Bus {
 
     // ---- CPU-facing reads/writes -------------------------------------------
 
+    #[inline]
     pub fn read8(&mut self, addr: u32) -> u32 {
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(byte) = self.ram.get(i) {
+                self.seq += 1;
+                return *byte as u32;
+            }
+        }
         let (value, region) = if addr < LOW_WINDOW {
             (self.low_read(addr, 1), Region::Low)
         } else if let Some(i) = self.ram_index(addr, 1) {
@@ -344,7 +352,15 @@ impl Bus {
         value
     }
 
+    #[inline]
     pub fn read16(&mut self, addr: u32) -> u32 {
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(Ok(bytes)) = self.ram.get(i..i.wrapping_add(2)).map(<[u8; 2]>::try_from) {
+                self.seq += 1;
+                return u16::from_le_bytes(bytes) as u32;
+            }
+        }
         let (value, region) = if addr < LOW_WINDOW {
             (self.low_read(addr, 2), Region::Low)
         } else if let Some(i) = self.ram_index(addr, 2) {
@@ -360,7 +376,20 @@ impl Bus {
         value
     }
 
+    #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
+        // Nearly every access: plain RAM, nobody tracing.
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(Ok(bytes)) = self.ram.get(i..i.wrapping_add(4)).map(<[u8; 4]>::try_from) {
+                self.seq += 1;
+                return u32::from_le_bytes(bytes);
+            }
+        }
+        self.read32_any(addr)
+    }
+
+    fn read32_any(&mut self, addr: u32) -> u32 {
         let (value, region) = if addr < LOW_WINDOW {
             (self.low_read(addr, 4), Region::Low)
         } else if let Some(i) = self.ram_index(addr, 4) {
@@ -379,7 +408,16 @@ impl Bus {
         value
     }
 
+    #[inline]
     pub fn write8(&mut self, addr: u32, value: u32) {
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(byte) = self.ram.get_mut(i) {
+                self.seq += 1;
+                *byte = value as u8;
+                return;
+            }
+        }
         let region = if addr < LOW_WINDOW {
             self.low_write(addr, 1, value);
             Region::Low
@@ -397,7 +435,16 @@ impl Bus {
         self.record(addr, 1, true, region, value);
     }
 
+    #[inline]
     pub fn write16(&mut self, addr: u32, value: u32) {
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(bytes) = self.ram.get_mut(i..i.wrapping_add(2)) {
+                self.seq += 1;
+                bytes.copy_from_slice(&(value as u16).to_le_bytes());
+                return;
+            }
+        }
         let region = if addr < LOW_WINDOW {
             self.low_write(addr, 2, value);
             Region::Low
@@ -416,7 +463,16 @@ impl Bus {
         self.record(addr, 2, true, region, value);
     }
 
+    #[inline]
     pub fn write32(&mut self, addr: u32, value: u32) {
+        if !self.trace && addr >= LOW_WINDOW {
+            let i = addr.wrapping_sub(self.base) as usize;
+            if let Some(bytes) = self.ram.get_mut(i..i.wrapping_add(4)) {
+                self.seq += 1;
+                bytes.copy_from_slice(&value.to_le_bytes());
+                return;
+            }
+        }
         let region = if addr < LOW_WINDOW {
             self.low_write(addr, 4, value);
             Region::Low
